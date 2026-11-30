@@ -210,6 +210,9 @@ class TranslationEngine {
         }.getOrDefault(emptyList())
     }
 
+    /** 텍스트의 주 언어를 판별한다. 사전 번역 시 한국어 영상 스킵 여부 판단에도 사용한다. */
+    suspend fun identifyLanguageCode(text: String): String = detectLanguage(text)
+
     private suspend fun detectLanguage(text: String): String {
         val sample = text.take(120)
         val mlDetected = runCatching {

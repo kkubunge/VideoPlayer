@@ -28,6 +28,8 @@ object AudioChunkExtractor {
         filePath: String,
         startMs: Long,
         durationMs: Long = 10_000L,
+        maxDurationMs: Long = 15_000L,
+        maxDecodeWallMs: Long = MAX_DECODE_WALL_MS,
     ): ByteArray? = withContext(Dispatchers.IO) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
@@ -55,7 +57,7 @@ object AudioChunkExtractor {
             val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return@withContext null
             extractor.selectTrack(audioTrackIndex)
             val startUs = startMs.coerceAtLeast(0L) * 1_000L
-            val endUs = startUs + durationMs.coerceIn(2_000L, 15_000L) * 1_000L
+            val endUs = startUs + durationMs.coerceIn(2_000L, maxDurationMs) * 1_000L
             // 구간 시작점 대사가 잘리지 않도록 직전 동기 프레임으로 이동
             extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
@@ -86,7 +88,7 @@ object AudioChunkExtractor {
             var outputDone = false
             val wallStart = System.currentTimeMillis()
 
-            while (!outputDone && (System.currentTimeMillis() - wallStart) < MAX_DECODE_WALL_MS) {
+            while (!outputDone && (System.currentTimeMillis() - wallStart) < maxDecodeWallMs) {
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
