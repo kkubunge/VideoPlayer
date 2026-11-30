@@ -135,6 +135,9 @@ data class PlayerSettings(
     val geminiApiKey: String = "",
     val autoTranscribeNoSubtitle: Boolean = true,
     val sortOrder: SortOrder = SortOrder.NAME_ASC,
+    // 원터치 인앱 업데이트 설정
+    val autoCheckUpdateOnLaunch: Boolean = true,
+    val skippedUpdateVersionCode: Int = 0,
 )
 
 @Serializable

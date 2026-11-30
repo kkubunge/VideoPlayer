@@ -18,6 +18,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import com.aiutil.videoplayer.App
 import com.aiutil.videoplayer.files.VideoScanner
 import com.aiutil.videoplayer.model.VideoItem
 import com.aiutil.videoplayer.ui.theme.VideoPlayerTheme
@@ -63,6 +64,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionFlags()
+        // 사용자가 '출처를 알 수 없는 앱 설치' 권한을 허용하고 돌아오면 즉시 설치 창을 띄운다.
+        App.updater.resumePendingInstallIfPermitted()
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -4,6 +4,7 @@ import android.app.Application
 import com.aiutil.videoplayer.data.BookmarkStore
 import com.aiutil.videoplayer.data.PlaybackHistoryStore
 import com.aiutil.videoplayer.data.SettingsStore
+import com.aiutil.videoplayer.update.AppUpdater
 import java.io.File
 
 class App : Application() {
@@ -14,6 +15,10 @@ class App : Application() {
         settings = SettingsStore(this)
         history = PlaybackHistoryStore(this)
         bookmarks = BookmarkStore(File(filesDir, "bookmarks.json"))
+        updater = AppUpdater(applicationContext)
+        if (settings.settings.value.autoCheckUpdateOnLaunch) {
+            updater.checkForUpdate(silentIfUpToDate = true)
+        }
     }
 
     companion object {
@@ -27,6 +32,9 @@ class App : Application() {
             private set
 
         lateinit var bookmarks: BookmarkStore
+            private set
+
+        lateinit var updater: AppUpdater
             private set
     }
 }

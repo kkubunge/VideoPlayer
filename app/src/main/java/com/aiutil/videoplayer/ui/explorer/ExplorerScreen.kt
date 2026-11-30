@@ -51,6 +51,8 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -104,7 +106,9 @@ import com.aiutil.videoplayer.model.SortOrder
 import com.aiutil.videoplayer.model.VideoBookmarkItem
 import com.aiutil.videoplayer.model.VideoFolder
 import com.aiutil.videoplayer.model.VideoItem
+import com.aiutil.videoplayer.ui.components.UpdateBannerCard
 import com.aiutil.videoplayer.ui.components.VideoThumbnail
+import com.aiutil.videoplayer.update.UpdateUiState
 import com.aiutil.videoplayer.util.Format
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -129,6 +133,8 @@ fun ExplorerScreen(
     val favoriteVideos by App.bookmarks.favoriteVideos.collectAsState()
     val favoriteFolders by App.bookmarks.favoriteFolders.collectAsState()
     val videoBookmarks by App.bookmarks.videoBookmarks.collectAsState()
+    val updateState by App.updater.state.collectAsState()
+    val hasAvailableUpdate = updateState is UpdateUiState.UpdateAvailable
 
     val favoriteVideoIds = remember(favoriteVideos) {
         buildSet {
@@ -440,7 +446,13 @@ fun ExplorerScreen(
                             Icon(Icons.Default.Refresh, contentDescription = "새로고침")
                         }
                         IconButton(onClick = onOpenSettings) {
-                            Icon(Icons.Default.Settings, contentDescription = "설정")
+                            if (hasAvailableUpdate) {
+                                BadgedBox(badge = { Badge() }) {
+                                    Icon(Icons.Default.Settings, contentDescription = "설정")
+                                }
+                            } else {
+                                Icon(Icons.Default.Settings, contentDescription = "설정")
+                            }
                         }
                     },
                 )
@@ -506,6 +518,18 @@ fun ExplorerScreen(
                 .fillMaxSize()
                 .padding(padding),
         ) {
+            UpdateBannerCard(
+                updateState = updateState,
+                skippedVersionCode = settings.skippedUpdateVersionCode,
+                onStartUpdate = { info -> App.updater.startDownloadAndInstall(info) },
+                onRetryInstall = { info, path -> App.updater.triggerInstallAgain(info, path) },
+                onOpenPermissionSettings = { App.updater.openUnknownSourcesSettings(context) },
+                onSkipVersion = { code ->
+                    App.settings.update { it.copy(skippedUpdateVersionCode = code) }
+                },
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+
             if (!hasReadPermission) {
                 PermissionCard(
                     title = "동영상 저장소 읽기 권한이 필요합니다",

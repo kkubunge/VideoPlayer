@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.aiutil.videoplayer.App
 import com.aiutil.videoplayer.BuildConfig
 import com.aiutil.videoplayer.model.DoubleTapAction
 import com.aiutil.videoplayer.model.PlayerSettings
@@ -40,6 +42,7 @@ import com.aiutil.videoplayer.model.SeekUnit
 import com.aiutil.videoplayer.model.SupportedLanguages
 import com.aiutil.videoplayer.model.TranslationEngineMode
 import com.aiutil.videoplayer.player.BackgroundPlaybackService
+import com.aiutil.videoplayer.ui.components.UpdateCenterCard
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -51,6 +54,7 @@ fun PlayerSettingsSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
+    val updateState by App.updater.state.collectAsState()
     var showApiKey by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
@@ -68,6 +72,18 @@ fun PlayerSettingsSheet(
                 text = "플레이어 & AI 설정",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
+            )
+
+            UpdateCenterCard(
+                updateState = updateState,
+                autoCheckOnLaunch = settings.autoCheckUpdateOnLaunch,
+                onCheckUpdate = { App.updater.checkForUpdate(silentIfUpToDate = false) },
+                onStartUpdate = { info -> App.updater.startDownloadAndInstall(info) },
+                onRetryInstall = { info, path -> App.updater.triggerInstallAgain(info, path) },
+                onOpenPermissionSettings = { App.updater.openUnknownSourcesSettings(context) },
+                onToggleAutoCheck = { checked ->
+                    onUpdate { it.copy(autoCheckUpdateOnLaunch = checked) }
+                },
             )
 
             HorizontalDivider()
