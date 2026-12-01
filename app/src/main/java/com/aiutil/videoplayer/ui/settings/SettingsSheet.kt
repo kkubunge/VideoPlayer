@@ -1,5 +1,7 @@
 package com.aiutil.videoplayer.ui.settings
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -9,14 +11,23 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -26,6 +37,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +55,7 @@ import com.aiutil.videoplayer.model.SupportedLanguages
 import com.aiutil.videoplayer.model.TranslationEngineMode
 import com.aiutil.videoplayer.player.BackgroundPlaybackService
 import com.aiutil.videoplayer.ui.components.UpdateCenterCard
+import com.aiutil.videoplayer.update.UpdateUiState
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -56,11 +69,58 @@ fun PlayerSettingsSheet(
     val context = LocalContext.current
     val updateState by App.updater.state.collectAsState()
     var showApiKey by remember { mutableStateOf(false) }
+    var showUpdateCategory by rememberSaveable { mutableStateOf(false) }
+
+    BackHandler(enabled = showUpdateCategory) {
+        showUpdateCategory = false
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
     ) {
+        if (showUpdateCategory) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    IconButton(onClick = { showUpdateCategory = false }) {
+                        Icon(
+                            imageVector = Icons.Default.ChevronLeft,
+                            contentDescription = "설정으로 돌아가기",
+                        )
+                    }
+                    Text(
+                        text = "업데이트",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+
+                UpdateCenterCard(
+                    updateState = updateState,
+                    autoCheckOnLaunch = settings.autoCheckUpdateOnLaunch,
+                    onCheckUpdate = { App.updater.checkForUpdate(silentIfUpToDate = false) },
+                    onStartUpdate = { info -> App.updater.startDownloadAndInstall(info) },
+                    onRetryInstall = { info, path -> App.updater.triggerInstallAgain(info, path) },
+                    onOpenPermissionSettings = { App.updater.openUnknownSourcesSettings(context) },
+                    onToggleAutoCheck = { checked ->
+                        onUpdate { it.copy(autoCheckUpdateOnLaunch = checked) }
+                    },
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+            return@ModalBottomSheet
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -72,18 +132,6 @@ fun PlayerSettingsSheet(
                 text = "플레이어 & AI 설정",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
-            )
-
-            UpdateCenterCard(
-                updateState = updateState,
-                autoCheckOnLaunch = settings.autoCheckUpdateOnLaunch,
-                onCheckUpdate = { App.updater.checkForUpdate(silentIfUpToDate = false) },
-                onStartUpdate = { info -> App.updater.startDownloadAndInstall(info) },
-                onRetryInstall = { info, path -> App.updater.triggerInstallAgain(info, path) },
-                onOpenPermissionSettings = { App.updater.openUnknownSourcesSettings(context) },
-                onToggleAutoCheck = { checked ->
-                    onUpdate { it.copy(autoCheckUpdateOnLaunch = checked) }
-                },
             )
 
             HorizontalDivider()
@@ -349,6 +397,78 @@ fun PlayerSettingsSheet(
             )
 
             HorizontalDivider()
+
+            // 업데이트 카테고리 진입 항목
+            val statusBadge = when (val st = updateState) {
+                is UpdateUiState.UpdateAvailable -> "새 버전 v${st.info.versionName}"
+                is UpdateUiState.Downloading -> "다운로드 ${(st.progressFraction * 100).toInt()}%"
+                is UpdateUiState.NeedsInstallPermission -> "설치 권한 필요"
+                is UpdateUiState.ReadyToInstall -> "설치 준비됨"
+                is UpdateUiState.Checking -> "확인 중..."
+                else -> "v${BuildConfig.VERSION_NAME}"
+            }
+            val highlightBadge = updateState is UpdateUiState.UpdateAvailable ||
+                updateState is UpdateUiState.Downloading ||
+                updateState is UpdateUiState.NeedsInstallPermission ||
+                updateState is UpdateUiState.ReadyToInstall
+
+            OutlinedCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showUpdateCategory = true },
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.SystemUpdate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "업데이트",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "최신 버전 확인 · 원터치 인앱 업데이트",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Surface(
+                        color = if (highlightBadge) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
+                        Text(
+                            text = statusBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (highlightBadge) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Default.ChevronRight,
+                        contentDescription = "열기",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
