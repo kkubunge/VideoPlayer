@@ -1,12 +1,9 @@
 package com.aiutil.videoplayer.ui.explorer
 
-import android.content.Intent
 import android.os.Environment
 import android.widget.Toast
-import androidx.core.content.ContextCompat
 import com.aiutil.videoplayer.ai.PreTranslateService
 import com.aiutil.videoplayer.ai.PreTranslateUiState
-import com.aiutil.videoplayer.player.BackgroundPlaybackService
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -545,12 +542,7 @@ fun ExplorerScreen(
 
             PreTranslateProgressBanner(
                 state = preTranslateState,
-                onCancel = {
-                    val cancelIntent = Intent(context, PreTranslateService::class.java).apply {
-                        action = PreTranslateService.ACTION_CANCEL
-                    }
-                    runCatching { context.startService(cancelIntent) }
-                },
+                onCancel = { PreTranslateService.cancelInApp() },
                 onDismissFinished = { PreTranslateService.clearFinishedStatus() },
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
             )
@@ -1305,19 +1297,13 @@ private fun VideoListContent(
                                 leadingIcon = { Icon(Icons.Default.Subtitles, null) },
                                 onClick = {
                                     menuExpanded = false
-                                    BackgroundPlaybackService.requestNotificationPermissionIfNeeded(itemContext)
-                                    val svcIntent = Intent(itemContext, PreTranslateService::class.java).apply {
-                                        action = PreTranslateService.ACTION_PRE_TRANSLATE
-                                        putExtra(PreTranslateService.EXTRA_VIDEO_URI, video.uri)
-                                        putExtra(PreTranslateService.EXTRA_DISPLAY_PATH, video.path)
-                                        putExtra(PreTranslateService.EXTRA_FILE_NAME, video.title)
-                                    }
-                                    runCatching {
-                                        ContextCompat.startForegroundService(itemContext, svcIntent)
-                                        Toast.makeText(itemContext, "백그라운드 무료 AI 자막 생성을 시작했습니다.", Toast.LENGTH_SHORT).show()
-                                    }.onFailure {
-                                        Toast.makeText(itemContext, "사전 번역 시작 실패: ${it.message}", Toast.LENGTH_SHORT).show()
-                                    }
+                                    PreTranslateService.enqueueInApp(
+                                        context = itemContext,
+                                        uriString = video.uri,
+                                        displayPath = video.path,
+                                        fileName = video.title,
+                                    )
+                                    Toast.makeText(itemContext, "무료 AI 자막 생성을 시작했습니다.", Toast.LENGTH_SHORT).show()
                                 },
                             )
                             DropdownMenuItem(
@@ -1582,20 +1568,14 @@ private fun FileExplorerContent(
                                             leadingIcon = { Icon(Icons.Default.Subtitles, null) },
                                             onClick = {
                                                 menuExpanded = false
-                                                BackgroundPlaybackService.requestNotificationPermissionIfNeeded(fileContext)
                                                 val v = entry.videoItem
-                                                val svcIntent = Intent(fileContext, PreTranslateService::class.java).apply {
-                                                    action = PreTranslateService.ACTION_PRE_TRANSLATE
-                                                    putExtra(PreTranslateService.EXTRA_VIDEO_URI, v?.uri.orEmpty())
-                                                    putExtra(PreTranslateService.EXTRA_DISPLAY_PATH, entry.path)
-                                                    putExtra(PreTranslateService.EXTRA_FILE_NAME, entry.name)
-                                                }
-                                                runCatching {
-                                                    ContextCompat.startForegroundService(fileContext, svcIntent)
-                                                    Toast.makeText(fileContext, "백그라운드 무료 AI 자막 생성을 시작했습니다.", Toast.LENGTH_SHORT).show()
-                                                }.onFailure {
-                                                    Toast.makeText(fileContext, "사전 번역 시작 실패: ${it.message}", Toast.LENGTH_SHORT).show()
-                                                }
+                                                PreTranslateService.enqueueInApp(
+                                                    context = fileContext,
+                                                    uriString = v?.uri.orEmpty(),
+                                                    displayPath = entry.path,
+                                                    fileName = entry.name,
+                                                )
+                                                Toast.makeText(fileContext, "무료 AI 자막 생성을 시작했습니다.", Toast.LENGTH_SHORT).show()
                                             },
                                         )
                                     }

@@ -4,7 +4,6 @@ import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.media.AudioManager
@@ -162,7 +161,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import androidx.core.content.ContextCompat
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import com.aiutil.videoplayer.App
@@ -2647,12 +2645,7 @@ fun PlayerScreen(
                                         )
                                     }
                                     TextButton(
-                                        onClick = {
-                                            val cancelIntent = Intent(context, PreTranslateService::class.java).apply {
-                                                action = PreTranslateService.ACTION_CANCEL
-                                            }
-                                            runCatching { context.startService(cancelIntent) }
-                                        },
+                                        onClick = { PreTranslateService.cancelInApp() },
                                     ) { Text("취소") }
                                 }
                                 if (pre.indeterminate) {
@@ -2684,19 +2677,13 @@ fun PlayerScreen(
                 if (!hasPreTranslatedKo && preTranslateState !is PreTranslateUiState.Running) {
                     OutlinedButton(
                         onClick = {
-                            BackgroundPlaybackService.requestNotificationPermissionIfNeeded(context)
-                            val svcIntent = Intent(context, PreTranslateService::class.java).apply {
-                                action = PreTranslateService.ACTION_PRE_TRANSLATE
-                                putExtra(PreTranslateService.EXTRA_VIDEO_URI, currentVideo.uri)
-                                putExtra(PreTranslateService.EXTRA_DISPLAY_PATH, currentVideo.path)
-                                putExtra(PreTranslateService.EXTRA_FILE_NAME, currentVideo.title)
-                            }
-                            runCatching {
-                                ContextCompat.startForegroundService(context, svcIntent)
-                                Toast.makeText(context, "이 영상의 전체 무료 AI 자막 생성을 시작했습니다.", Toast.LENGTH_SHORT).show()
-                            }.onFailure {
-                                Toast.makeText(context, "자막 생성 시작 실패: ${it.message}", Toast.LENGTH_SHORT).show()
-                            }
+                            PreTranslateService.enqueueInApp(
+                                context = context,
+                                uriString = currentVideo.uri,
+                                displayPath = currentVideo.path,
+                                fileName = currentVideo.title,
+                            )
+                            Toast.makeText(context, "이 영상의 전체 무료 AI 자막 생성을 시작했습니다.", Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
