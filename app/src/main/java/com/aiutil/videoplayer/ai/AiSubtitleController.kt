@@ -333,9 +333,10 @@ class AiSubtitleController(
         activeTranscribeWindowStart = normalizedStart
         transcribeJob = scope.launch {
             try {
+                val rangeLabel = "${formatWindowTime(normalizedStart)}~${formatWindowTime(normalizedStart + AUDIO_WINDOW_MS)}"
                 val hasOnDevice = OnDeviceModelManager.isInstalled(context)
                 val newCues: List<SubtitleCue> = if (hasOnDevice) {
-                    _statusText.value = "무료 온디바이스 AI 인식·번역 중..."
+                    _statusText.value = "$rangeLabel 무료 AI 자막 생성 중..."
                     val samples = AudioChunkExtractor.extractFloatPcmChunk(
                         context = context,
                         uriString = video.uri,
@@ -376,7 +377,7 @@ class AiSubtitleController(
                         }
                     }
                 } else {
-                    _statusText.value = "Gemini AI 오디오 인식·번역 중..."
+                    _statusText.value = "$rangeLabel Gemini AI 번역 중..."
                     val m4a = AudioChunkExtractor.extractM4aChunk(
                         context = context,
                         uriString = video.uri,
@@ -474,6 +475,13 @@ class AiSubtitleController(
             outFile.writeText(SubtitleParser.toSrt(list, useTranslated = true), Charsets.UTF_8)
             outFile
         }
+    }
+
+    private fun formatWindowTime(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val min = totalSec / 60L
+        val sec = totalSec % 60L
+        return String.format(java.util.Locale.US, "%02d:%02d", min, sec)
     }
 
     fun release() {

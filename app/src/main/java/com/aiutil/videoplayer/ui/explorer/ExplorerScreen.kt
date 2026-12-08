@@ -5,6 +5,8 @@ import android.os.Environment
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.aiutil.videoplayer.ai.PreTranslateService
+import com.aiutil.videoplayer.ai.PreTranslateUiState
+import com.aiutil.videoplayer.player.BackgroundPlaybackService
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -138,6 +140,14 @@ fun ExplorerScreen(
     val videoBookmarks by App.bookmarks.videoBookmarks.collectAsState()
     val updateState by App.updater.state.collectAsState()
     val hasAvailableUpdate = updateState is UpdateUiState.UpdateAvailable
+    val preTranslateState by PreTranslateService.uiState.collectAsState()
+
+    LaunchedEffect(preTranslateState) {
+        val fin = preTranslateState as? PreTranslateUiState.Finished ?: return@LaunchedEffect
+        if (!fin.isError && !fin.isSkipped) {
+            triggerRefresh()
+        }
+    }
 
     val favoriteVideoIds = remember(favoriteVideos) {
         buildSet {
@@ -531,6 +541,18 @@ fun ExplorerScreen(
                     App.settings.update { it.copy(skippedUpdateVersionCode = code) }
                 },
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            )
+
+            PreTranslateProgressBanner(
+                state = preTranslateState,
+                onCancel = {
+                    val cancelIntent = Intent(context, PreTranslateService::class.java).apply {
+                        action = PreTranslateService.ACTION_CANCEL
+                    }
+                    runCatching { context.startService(cancelIntent) }
+                },
+                onDismissFinished = { PreTranslateService.clearFinishedStatus() },
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
             )
 
             if (!hasReadPermission) {
@@ -1283,6 +1305,7 @@ private fun VideoListContent(
                                 leadingIcon = { Icon(Icons.Default.Subtitles, null) },
                                 onClick = {
                                     menuExpanded = false
+                                    BackgroundPlaybackService.requestNotificationPermissionIfNeeded(itemContext)
                                     val svcIntent = Intent(itemContext, PreTranslateService::class.java).apply {
                                         action = PreTranslateService.ACTION_PRE_TRANSLATE
                                         putExtra(PreTranslateService.EXTRA_VIDEO_URI, video.uri)
@@ -1559,6 +1582,7 @@ private fun FileExplorerContent(
                                             leadingIcon = { Icon(Icons.Default.Subtitles, null) },
                                             onClick = {
                                                 menuExpanded = false
+                                                BackgroundPlaybackService.requestNotificationPermissionIfNeeded(fileContext)
                                                 val v = entry.videoItem
                                                 val svcIntent = Intent(fileContext, PreTranslateService::class.java).apply {
                                                     action = PreTranslateService.ACTION_PRE_TRANSLATE
@@ -2019,4 +2043,113 @@ private fun TextInputDialog(
             }
         },
     )
+}
+
+@Composable
+private fun PreTranslateProgressBanner(
+    state: PreTranslateUiState,
+    onCancel: () -> Unit,
+    onDismissFinished: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    when (state) {
+        PreTranslateUiState.Idle -> Unit
+
+        is PreTranslateUiState.Running -> {
+            Card(
+                modifier = modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                ),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "AI 자막 생성 중 · ${state.fileName}",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val queueInfo = if (state.queuedCount > 0) " · 외 ${state.queuedCount}개 대기" else ""
+                            Text(
+                                text = "${state.stage}$queueInfo",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(onClick = onCancel) {
+                            Text("취소")
+                        }
+                    }
+                    if (state.indeterminate) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { state.progress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+
+        is PreTranslateUiState.Finished -> {
+            val bgColor = when {
+                state.isError -> MaterialTheme.colorScheme.errorContainer
+                state.isSkipped -> MaterialTheme.colorScheme.surfaceVariant
+                else -> MaterialTheme.colorScheme.tertiaryContainer
+            }
+            val titlePrefix = when {
+                state.isError -> "AI 자막 생성 실패"
+                state.isSkipped -> "AI 자막 생성 건너뜀"
+                else -> "AI 자막 생성 완료"
+            }
+            Card(
+                modifier = modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = bgColor),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "$titlePrefix · ${state.fileName}",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = state.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(onClick = onDismissFinished) {
+                        Text("닫기")
+                    }
+                }
+            }
+        }
+    }
 }

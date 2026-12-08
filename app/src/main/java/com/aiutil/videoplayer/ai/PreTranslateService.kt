@@ -28,10 +28,36 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+
+sealed interface PreTranslateUiState {
+    data object Idle : PreTranslateUiState
+
+    data class Running(
+        val fileName: String,
+        val displayPath: String,
+        val stage: String,
+        val progress: Float,
+        val cueCount: Int,
+        val queuedCount: Int,
+        val indeterminate: Boolean,
+    ) : PreTranslateUiState
+
+    data class Finished(
+        val fileName: String,
+        val message: String,
+        val isError: Boolean,
+        val isSkipped: Boolean,
+        val completedAtMs: Long = System.currentTimeMillis(),
+    ) : PreTranslateUiState
+}
 
 /**
  * 백그라운드에서 영상 언어를 판별하고 일본어·중국어·영어 영상이면
@@ -65,6 +91,13 @@ class PreTranslateService : Service() {
         if (intent?.action == ACTION_CANCEL) {
             if (!isForeground) startForegroundCompat(buildProgressNotification("사전 번역 취소 중…", 0, 0))
             workerJob?.cancel()
+            pendingCount.set(0)
+            _uiState.value = PreTranslateUiState.Finished(
+                fileName = (_uiState.value as? PreTranslateUiState.Running)?.fileName ?: "동영상",
+                message = "사용자가 AI 자막 생성을 취소했습니다.",
+                isError = false,
+                isSkipped = true,
+            )
             stopForegroundCompat()
             stopSelf()
             return START_NOT_STICKY
@@ -89,7 +122,22 @@ class PreTranslateService : Service() {
             startForegroundCompat(buildProgressNotification("사전 번역 준비 중 · $fileName", 0, 0))
         }
 
-        pendingCount.incrementAndGet()
+        val totalPending = pendingCount.incrementAndGet()
+        if (_uiState.value !is PreTranslateUiState.Running) {
+            _uiState.value = PreTranslateUiState.Running(
+                fileName = fileName,
+                displayPath = displayPath,
+                stage = "사전 번역 준비 중…",
+                progress = 0f,
+                cueCount = 0,
+                queuedCount = (totalPending - 1).coerceAtLeast(0),
+                indeterminate = true,
+            )
+        } else {
+            val cur = _uiState.value as PreTranslateUiState.Running
+            _uiState.value = cur.copy(queuedCount = (totalPending - 1).coerceAtLeast(0))
+        }
+
         queue.trySend(Request(uriString, displayPath, fileName))
         ensureWorkerStarted()
         return START_NOT_STICKY
@@ -116,9 +164,16 @@ class PreTranslateService : Service() {
                         throw ce
                     } catch (t: Throwable) {
                         Log.w(TAG, "사전 번역 실패: ${req.fileName}", t)
+                        val msg = t.message ?: "오류가 발생했습니다"
+                        _uiState.value = PreTranslateUiState.Finished(
+                            fileName = req.fileName,
+                            message = msg,
+                            isError = true,
+                            isSkipped = false,
+                        )
                         showResultNotification(
                             title = "사전 번역 실패 · ${req.fileName}",
-                            text = t.message ?: "오류가 발생했습니다",
+                            text = msg,
                         )
                     } finally {
                         if (pendingCount.decrementAndGet() <= 0) {
@@ -135,6 +190,32 @@ class PreTranslateService : Service() {
         }
     }
 
+    private fun publishRunning(
+        req: Request,
+        stage: String,
+        progress: Float,
+        cueCount: Int,
+        indeterminate: Boolean,
+        notifText: String? = null,
+    ) {
+        val queued = (pendingCount.get() - 1).coerceAtLeast(0)
+        _uiState.value = PreTranslateUiState.Running(
+            fileName = req.fileName,
+            displayPath = req.displayPath,
+            stage = stage,
+            progress = progress.coerceIn(0f, 1f),
+            cueCount = cueCount,
+            queuedCount = queued,
+            indeterminate = indeterminate,
+        )
+        val pct = (progress * 100).toInt().coerceIn(0, 100)
+        updateProgressNotification(
+            text = notifText ?: "$stage · ${req.fileName}",
+            current = if (indeterminate) 0 else pct,
+            total = if (indeterminate) 0 else 100,
+        )
+    }
+
     private suspend fun processRequest(req: Request) {
         val settings = App.settings.settings.value
         val targetLang = settings.targetLangCode.ifBlank { "ko" }.lowercase()
@@ -144,6 +225,12 @@ class PreTranslateService : Service() {
         val existingSubs = if (resolvedPath.isNotBlank()) VideoScanner.findCompanionSubtitles(resolvedPath) else emptyList()
         if (existingSubs.any { LanguageFilter.isPreTranslatedKoreanSubtitleFile(it.name) }) {
             Log.d(TAG, "이미 한국어 자막이 있어 사전 번역 생략: $resolvedPath")
+            _uiState.value = PreTranslateUiState.Finished(
+                fileName = req.fileName,
+                message = "이미 한국어 자막(.ko.srt)이 있어 생략했습니다.",
+                isError = false,
+                isSkipped = true,
+            )
             return
         }
 
@@ -154,16 +241,24 @@ class PreTranslateService : Service() {
                 SubtitleParser.parseAuto(foreignSub.readText(Charsets.UTF_8), foreignSub.extension)
             }.getOrDefault(emptyList())
             if (parsed.isNotEmpty()) {
+                publishRunning(req, "외국어 자막 언어 확인 중…", 0.15f, 0, indeterminate = true)
                 val sample = parsed.take(5).joinToString(" ") { it.originalText }
                 val lang = engine.identifyLanguageCode(sample)
                 if (!LanguageFilter.isAllowedSourceLanguage(lang)) {
+                    val msg = "번역 대상 언어(일·중·영)가 아니어서 생략했습니다."
+                    _uiState.value = PreTranslateUiState.Finished(
+                        fileName = req.fileName,
+                        message = msg,
+                        isError = false,
+                        isSkipped = true,
+                    )
                     showResultNotification(
                         title = "사전 번역 건너뜀 · ${req.fileName}",
-                        text = "번역 대상 언어(일·중·영)가 아니어서 생략했습니다.",
+                        text = msg,
                     )
                     return
                 }
-                updateProgressNotification("자막 파일 번역 중 · ${req.fileName}", 50, 100)
+                publishRunning(req, "자막 파일 번역 중 (${parsed.size}줄)…", 0.5f, 0, indeterminate = false)
                 val translated = engine.translateBatch(
                     texts = parsed.map { it.originalText },
                     targetLangCode = targetLang,
@@ -182,6 +277,12 @@ class PreTranslateService : Service() {
                     srtContent = srtText,
                     existingMediaStoreUri = null,
                 )
+                _uiState.value = PreTranslateUiState.Finished(
+                    fileName = req.fileName,
+                    message = "${saved.first} 저장 완료 (${merged.size}줄)",
+                    isError = false,
+                    isSkipped = false,
+                )
                 showResultNotification(
                     title = "사전 번역 완료 (${merged.size}줄)",
                     text = "${saved.first} 저장됨 · 바로 재생할 수 있습니다.",
@@ -190,8 +291,27 @@ class PreTranslateService : Service() {
             }
         }
 
-        updateProgressNotification("무료 AI 모델 확인 중 · ${req.fileName}", 0, 100)
-        OnDeviceModelManager.ensureModelsReady(applicationContext)
+        publishRunning(req, "무료 AI 모델 확인 중…", 0f, 0, indeterminate = true)
+        val modelWatchJob = scope.launch {
+            OnDeviceModelManager.state.collectLatest { ms ->
+                if (ms is OnDeviceModelManager.ModelState.Downloading) {
+                    val pct = (ms.progress * 100).toInt().coerceIn(0, 100)
+                    publishRunning(
+                        req = req,
+                        stage = "${ms.phase} ($pct%)",
+                        progress = ms.progress,
+                        cueCount = 0,
+                        indeterminate = ms.progress <= 0f,
+                        notifText = "${ms.phase} ($pct%) · ${req.fileName}",
+                    )
+                }
+            }
+        }
+        try {
+            OnDeviceModelManager.ensureModelsReady(applicationContext)
+        } finally {
+            modelWatchJob.cancel()
+        }
 
         val collectedCues = ArrayList<SubtitleCue>()
         var existingMediaStoreUri: Uri? = null
@@ -204,15 +324,20 @@ class PreTranslateService : Service() {
             TranslationEngineMode.ML_KIT
         }
 
+        publishRunning(req, "음성 구간 분석 및 자막 생성 중 (0%)", 0.01f, 0, indeterminate = false)
+
         val summary = onDeviceStt.transcribeFullVideoStream(
             uriString = req.uriString,
             filePath = resolvedPath,
             onProgress = { frac ->
                 val pct = (frac * 100).toInt().coerceIn(0, 99)
-                updateProgressNotification(
-                    text = "무료 AI 자막 생성 중 ($pct% · ${collectedCues.size}줄) · ${req.fileName}",
-                    current = pct,
-                    total = 100,
+                publishRunning(
+                    req = req,
+                    stage = "음성 인식·번역 중 ($pct% · ${collectedCues.size}줄)",
+                    progress = frac.coerceIn(0.01f, 0.99f),
+                    cueCount = collectedCues.size,
+                    indeterminate = false,
+                    notifText = "무료 AI 자막 생성 중 ($pct% · ${collectedCues.size}줄) · ${req.fileName}",
                 )
             },
             onBatchReady = { batch ->
@@ -253,6 +378,12 @@ class PreTranslateService : Service() {
         )
 
         if (summary.skippedReason != null) {
+            _uiState.value = PreTranslateUiState.Finished(
+                fileName = req.fileName,
+                message = summary.skippedReason,
+                isError = false,
+                isSkipped = true,
+            )
             showResultNotification(
                 title = "사전 번역 건너뜀 · ${req.fileName}",
                 text = summary.skippedReason,
@@ -261,9 +392,16 @@ class PreTranslateService : Service() {
         }
 
         if (collectedCues.isEmpty()) {
+            val msg = "인식된 일·중·영 대사가 없어 자막 파일을 만들지 않았습니다."
+            _uiState.value = PreTranslateUiState.Finished(
+                fileName = req.fileName,
+                message = msg,
+                isError = false,
+                isSkipped = true,
+            )
             showResultNotification(
                 title = "사전 번역 결과 없음 · ${req.fileName}",
-                text = "인식된 일·중·영 대사가 없어 자막 파일을 만들지 않았습니다.",
+                text = msg,
             )
             return
         }
@@ -281,6 +419,12 @@ class PreTranslateService : Service() {
             existingMediaStoreUri = existingMediaStoreUri,
         )
 
+        _uiState.value = PreTranslateUiState.Finished(
+            fileName = req.fileName,
+            message = "${saved.first} 저장 완료 (${sorted.size}줄)",
+            isError = false,
+            isSkipped = false,
+        )
         showResultNotification(
             title = "사전 번역 완료 (${sorted.size}줄)",
             text = "${saved.first} 저장됨 · 바로 재생할 수 있습니다.",
@@ -448,5 +592,14 @@ class PreTranslateService : Service() {
         const val EXTRA_VIDEO_URI = "video_uri"
         const val EXTRA_DISPLAY_PATH = "display_path"
         const val EXTRA_FILE_NAME = "file_name"
+
+        private val _uiState = MutableStateFlow<PreTranslateUiState>(PreTranslateUiState.Idle)
+        val uiState: StateFlow<PreTranslateUiState> = _uiState.asStateFlow()
+
+        fun clearFinishedStatus() {
+            if (_uiState.value is PreTranslateUiState.Finished) {
+                _uiState.value = PreTranslateUiState.Idle
+            }
+        }
     }
 }

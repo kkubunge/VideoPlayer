@@ -161,8 +161,14 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import androidx.core.content.ContextCompat
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import com.aiutil.videoplayer.App
 import com.aiutil.videoplayer.ai.AiSubtitleController
+import com.aiutil.videoplayer.ai.LanguageFilter
+import com.aiutil.videoplayer.ai.PreTranslateService
+import com.aiutil.videoplayer.ai.PreTranslateUiState
 import com.aiutil.videoplayer.files.FileExplorerManager
 import com.aiutil.videoplayer.files.VideoScanner
 import com.aiutil.videoplayer.files.VideoTrimmer
@@ -350,6 +356,7 @@ fun PlayerScreen(
     val subtitleStatus by subtitleController.statusText.collectAsState()
     val loadedSubName by subtitleController.loadedSubtitleName.collectAsState()
     val syncOffsetMs by subtitleController.syncOffsetMs.collectAsState()
+    val preTranslateState by PreTranslateService.uiState.collectAsState()
 
     fun applyBrightness(value: Float) {
         val clamped = value.coerceIn(GestureMath.MIN_BRIGHTNESS, GestureMath.MAX_BRIGHTNESS)
@@ -1330,13 +1337,23 @@ fun PlayerScreen(
             }
         }
 
-        // 3-1. 우측 상단 구석 상태 & 안내 배지 (가로보기·이어보기·화면비율 등 안내 + AI 번역 중 상태)
-        val showCornerAiBadge = subtitlesVisible &&
-            !controlsVisible &&
-            !isInPipMode &&
+        // 3-1. 우측 상단 구석 상태 & 안내 배지 (가로보기·이어보기·화면비율 등 안내 + AI 자막/번역 진행 현황)
+        val runningPre = preTranslateState as? PreTranslateUiState.Running
+        val showCornerAiBadge = !isInPipMode &&
             !showTrimSheet &&
-            settings.aiTranslateEnabled &&
-            subtitleStatus.contains("중")
+            (
+                runningPre != null ||
+                    (
+                        subtitlesVisible &&
+                            settings.aiTranslateEnabled &&
+                            (
+                                subtitleStatus.contains("중") ||
+                                    subtitleStatus.contains("대기") ||
+                                    subtitleStatus.contains("불가") ||
+                                    subtitleStatus.contains("모델")
+                                )
+                        )
+                )
         val notice = cornerNotice
         if (!isInPipMode && (showCornerAiBadge || notice != null)) {
             Column(
@@ -1350,16 +1367,56 @@ fun PlayerScreen(
                 horizontalAlignment = Alignment.End,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (showCornerAiBadge) {
+                if (runningPre != null) {
+                    val pct = (runningPre.progress * 100).toInt().coerceIn(0, 100)
+                    val badgeLabel = if (runningPre.indeterminate) {
+                        "AI 자막: ${runningPre.stage}"
+                    } else {
+                        "AI 자막 ${pct}% (${runningPre.cueCount}줄)"
+                    }
                     Surface(
-                        color = Color.Black.copy(alpha = 0.32f),
+                        color = Color.Black.copy(alpha = 0.62f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.widthIn(max = 240.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = badgeLabel,
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (runningPre.indeterminate) {
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .width(160.dp)
+                                        .height(2.5.dp),
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    progress = { runningPre.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .width(160.dp)
+                                        .height(2.5.dp),
+                                )
+                            }
+                        }
+                    }
+                } else if (showCornerAiBadge) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.56f),
                         shape = RoundedCornerShape(10.dp),
                     ) {
                         Text(
                             text = subtitleStatus,
-                            color = Color.White.copy(alpha = 0.78f),
-                            fontSize = 10.sp,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            color = Color.White.copy(alpha = 0.92f),
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                         )
                     }
                 }
@@ -2552,6 +2609,98 @@ fun PlayerScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
+                }
+
+                when (val pre = preTranslateState) {
+                    is PreTranslateUiState.Running -> {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                            ),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "전체 자막 생성 중 · ${pre.fileName}",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = pre.stage,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            val cancelIntent = Intent(context, PreTranslateService::class.java).apply {
+                                                action = PreTranslateService.ACTION_CANCEL
+                                            }
+                                            runCatching { context.startService(cancelIntent) }
+                                        },
+                                    ) { Text("취소") }
+                                }
+                                if (pre.indeterminate) {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                } else {
+                                    LinearProgressIndicator(
+                                        progress = { pre.progress.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is PreTranslateUiState.Finished -> {
+                        Text(
+                            text = "사전 생성: ${pre.fileName} · ${pre.message}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (pre.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
+
+                    PreTranslateUiState.Idle -> Unit
+                }
+
+                val hasPreTranslatedKo = loadedSubName?.let {
+                    LanguageFilter.isPreTranslatedKoreanSubtitleFile(it)
+                } == true
+                if (!hasPreTranslatedKo && preTranslateState !is PreTranslateUiState.Running) {
+                    OutlinedButton(
+                        onClick = {
+                            BackgroundPlaybackService.requestNotificationPermissionIfNeeded(context)
+                            val svcIntent = Intent(context, PreTranslateService::class.java).apply {
+                                action = PreTranslateService.ACTION_PRE_TRANSLATE
+                                putExtra(PreTranslateService.EXTRA_VIDEO_URI, currentVideo.uri)
+                                putExtra(PreTranslateService.EXTRA_DISPLAY_PATH, currentVideo.path)
+                                putExtra(PreTranslateService.EXTRA_FILE_NAME, currentVideo.title)
+                            }
+                            runCatching {
+                                ContextCompat.startForegroundService(context, svcIntent)
+                                Toast.makeText(context, "이 영상의 전체 무료 AI 자막 생성을 시작했습니다.", Toast.LENGTH_SHORT).show()
+                            }.onFailure {
+                                Toast.makeText(context, "자막 생성 시작 실패: ${it.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("이 영상 전체 무료 AI 자막 미리 생성")
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { showSubtitleFileDialog = true }) {
