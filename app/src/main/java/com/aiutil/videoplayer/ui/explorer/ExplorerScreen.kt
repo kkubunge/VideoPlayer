@@ -142,13 +142,6 @@ fun ExplorerScreen(
     val hasAvailableUpdate = updateState is UpdateUiState.UpdateAvailable
     val preTranslateState by PreTranslateService.uiState.collectAsState()
 
-    LaunchedEffect(preTranslateState) {
-        val fin = preTranslateState as? PreTranslateUiState.Finished ?: return@LaunchedEffect
-        if (!fin.isError && !fin.isSkipped) {
-            triggerRefresh()
-        }
-    }
-
     val favoriteVideoIds = remember(favoriteVideos) {
         buildSet {
             favoriteVideos.forEach {
@@ -204,6 +197,13 @@ fun ExplorerScreen(
 
     fun triggerRefresh() {
         localRefresh++
+    }
+
+    LaunchedEffect(preTranslateState) {
+        val fin = preTranslateState as? PreTranslateUiState.Finished ?: return@LaunchedEffect
+        if (!fin.isError && !fin.isSkipped) {
+            triggerRefresh()
+        }
     }
 
     // 뒤로가기 버튼 처리: 폴더나 선택/검색 상태에서는 앱 종료 대신 이전 화면·상위 폴더로 이동
