@@ -1,6 +1,7 @@
 package com.aiutil.videoplayer
 
 import android.app.Application
+import com.aiutil.videoplayer.ai.OnDeviceModelManager
 import com.aiutil.videoplayer.data.BookmarkStore
 import com.aiutil.videoplayer.data.PlaybackHistoryStore
 import com.aiutil.videoplayer.data.SettingsStore
@@ -16,6 +17,7 @@ class App : Application() {
         history = PlaybackHistoryStore(this)
         bookmarks = BookmarkStore(File(filesDir, "bookmarks.json"))
         updater = AppUpdater(applicationContext)
+        OnDeviceModelManager.refreshState(this)
         if (settings.settings.value.autoCheckUpdateOnLaunch) {
             updater.checkForUpdate(silentIfUpToDate = true)
         }

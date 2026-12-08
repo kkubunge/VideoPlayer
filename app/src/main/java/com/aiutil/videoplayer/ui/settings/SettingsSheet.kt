@@ -17,13 +17,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -37,6 +40,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,6 +52,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.aiutil.videoplayer.App
 import com.aiutil.videoplayer.BuildConfig
+import com.aiutil.videoplayer.ai.OnDeviceModelManager
 import com.aiutil.videoplayer.model.DoubleTapAction
 import com.aiutil.videoplayer.model.PlayerSettings
 import com.aiutil.videoplayer.model.SeekUnit
@@ -56,6 +61,7 @@ import com.aiutil.videoplayer.model.TranslationEngineMode
 import com.aiutil.videoplayer.player.BackgroundPlaybackService
 import com.aiutil.videoplayer.ui.components.UpdateCenterCard
 import com.aiutil.videoplayer.update.UpdateUiState
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -68,6 +74,8 @@ fun PlayerSettingsSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
     val updateState by App.updater.state.collectAsState()
+    val modelState by OnDeviceModelManager.state.collectAsState()
+    val scope = rememberCoroutineScope()
     var showApiKey by remember { mutableStateOf(false) }
     var showUpdateCategory by rememberSaveable { mutableStateOf(false) }
 
@@ -326,12 +334,94 @@ fun PlayerSettingsSheet(
 
             SettingsSwitchRow(
                 title = "자막 없는 영상 오디오 AI 전사·번역",
-                subtitle = "Gemini API 키가 있을 때 음성을 추출해 자동 자막을 만듭니다.",
+                subtitle = "일·중·영 → 한국어 자동 번역 (기타 언어 자동 스킵, 무료 오프라인 모델 우선 사용)",
                 checked = settings.autoTranscribeNoSubtitle,
                 onCheckedChange = { checked ->
                     onUpdate { it.copy(autoTranscribeNoSubtitle = checked) }
                 },
             )
+
+            OutlinedCard(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "무료 오프라인 음성인식 모델 (Silero VAD + SenseVoice)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    when (val ms = modelState) {
+                        is OnDeviceModelManager.ModelState.Ready -> {
+                            val mb = ms.paths.totalSizeBytes / (1024 * 1024)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "설치됨 (${mb}MB · 한도 무제한 무료)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                OutlinedButton(
+                                    onClick = { scope.launch { OnDeviceModelManager.deleteModels(context) } },
+                                ) { Text("삭제") }
+                            }
+                        }
+
+                        is OnDeviceModelManager.ModelState.Downloading -> {
+                            Text(
+                                text = ms.phase,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            LinearProgressIndicator(
+                                progress = { ms.progress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        is OnDeviceModelManager.ModelState.Error -> {
+                            Text(
+                                text = "오류: ${ms.message}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            Button(
+                                onClick = {
+                                    scope.launch { runCatching { OnDeviceModelManager.ensureModelsReady(context) } }
+                                },
+                            ) { Text("모델 다시 받기 (~160MB)") }
+                        }
+
+                        OnDeviceModelManager.ModelState.NotInstalled -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "미설치 (API 키 없이 무료 번역 가능)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(
+                                    onClick = {
+                                        scope.launch { runCatching { OnDeviceModelManager.ensureModelsReady(context) } }
+                                    },
+                                ) { Text("지금 받기 (~160MB)") }
+                            }
+                        }
+                    }
+                }
+            }
 
             Text(
                 text = "번역 대상 언어: ${SupportedLanguages.displayName(settings.targetLangCode)}",
@@ -381,7 +471,7 @@ fun PlayerSettingsSheet(
                 value = settings.geminiApiKey,
                 onValueChange = { key -> onUpdate { it.copy(geminiApiKey = key) } },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("Gemini API 키 (선택 - 무자막 음성 번역용)") },
+                label = { Text("Gemini API 키 (선택 - 문맥 번역 보강용, 없어도 무료 온디바이스 동작)") },
                 placeholder = { Text("AQ.... 또는 AIza...") },
                 singleLine = true,
                 visualTransformation = if (showApiKey) {

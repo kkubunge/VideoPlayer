@@ -1,7 +1,10 @@
 package com.aiutil.videoplayer.ui.explorer
 
+import android.content.Intent
 import android.os.Environment
 import android.widget.Toast
+import androidx.core.content.ContextCompat
+import com.aiutil.videoplayer.ai.PreTranslateService
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -1262,6 +1265,7 @@ private fun VideoListContent(
                     }
 
                     Box {
+                        val itemContext = LocalContext.current
                         IconButton(onClick = { menuExpanded = true }) {
                             Icon(Icons.Default.MoreVert, contentDescription = "작업 메뉴")
                         }
@@ -1273,6 +1277,25 @@ private fun VideoListContent(
                                 text = { Text("재생") },
                                 leadingIcon = { Icon(Icons.Default.PlayArrow, null) },
                                 onClick = { menuExpanded = false; onVideoClick(video) },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("AI 자막 미리 생성 (무료)") },
+                                leadingIcon = { Icon(Icons.Default.Subtitles, null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    val svcIntent = Intent(itemContext, PreTranslateService::class.java).apply {
+                                        action = PreTranslateService.ACTION_PRE_TRANSLATE
+                                        putExtra(PreTranslateService.EXTRA_VIDEO_URI, video.uri)
+                                        putExtra(PreTranslateService.EXTRA_DISPLAY_PATH, video.path)
+                                        putExtra(PreTranslateService.EXTRA_FILE_NAME, video.title)
+                                    }
+                                    runCatching {
+                                        ContextCompat.startForegroundService(itemContext, svcIntent)
+                                        Toast.makeText(itemContext, "백그라운드 무료 AI 자막 생성을 시작했습니다.", Toast.LENGTH_SHORT).show()
+                                    }.onFailure {
+                                        Toast.makeText(itemContext, "사전 번역 시작 실패: ${it.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
                             )
                             DropdownMenuItem(
                                 text = { Text(if (isFav) "즐겨찾기 해제" else "즐겨찾기 추가") },
@@ -1529,6 +1552,29 @@ private fun FileExplorerContent(
                                         text = { Text(if (entry.isDirectory) "열기" else "재생") },
                                         onClick = { menuExpanded = false; onEntryClick(entry) },
                                     )
+                                    if (entry.isVideo) {
+                                        val fileContext = LocalContext.current
+                                        DropdownMenuItem(
+                                            text = { Text("AI 자막 미리 생성 (무료)") },
+                                            leadingIcon = { Icon(Icons.Default.Subtitles, null) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                val v = entry.videoItem
+                                                val svcIntent = Intent(fileContext, PreTranslateService::class.java).apply {
+                                                    action = PreTranslateService.ACTION_PRE_TRANSLATE
+                                                    putExtra(PreTranslateService.EXTRA_VIDEO_URI, v?.uri.orEmpty())
+                                                    putExtra(PreTranslateService.EXTRA_DISPLAY_PATH, entry.path)
+                                                    putExtra(PreTranslateService.EXTRA_FILE_NAME, entry.name)
+                                                }
+                                                runCatching {
+                                                    ContextCompat.startForegroundService(fileContext, svcIntent)
+                                                    Toast.makeText(fileContext, "백그라운드 무료 AI 자막 생성을 시작했습니다.", Toast.LENGTH_SHORT).show()
+                                                }.onFailure {
+                                                    Toast.makeText(fileContext, "사전 번역 시작 실패: ${it.message}", Toast.LENGTH_SHORT).show()
+                                                }
+                                            },
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text(if (isFav) "즐겨찾기 해제" else "즐겨찾기 추가") },
                                         leadingIcon = {

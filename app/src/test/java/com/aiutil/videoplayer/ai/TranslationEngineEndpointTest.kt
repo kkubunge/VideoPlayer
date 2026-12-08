@@ -92,4 +92,24 @@ class TranslationEngineEndpointTest {
         assertEquals(0L, list[0].startOffsetMs)
         assertEquals(8000L, list[0].endOffsetMs)
     }
+
+    @Test
+    fun `endpoint cache prioritizes last successful index and skips failed indices`() {
+        var now = 1_000L
+        val cache = GeminiEndpointCache(clockMs = { now })
+
+        assertEquals(listOf(0, 1, 2, 3), cache.orderedIndices(4))
+
+        cache.markFailed(0)
+        assertEquals(listOf(1, 2, 3), cache.orderedIndices(4))
+
+        cache.markSuccess(2)
+        assertEquals(listOf(2, 1, 3), cache.orderedIndices(4))
+
+        cache.markRateLimited(cooldownMs = 60_000L)
+        assertTrue(cache.isInCooldown())
+
+        now += 61_000L
+        assertTrue(!cache.isInCooldown())
+    }
 }

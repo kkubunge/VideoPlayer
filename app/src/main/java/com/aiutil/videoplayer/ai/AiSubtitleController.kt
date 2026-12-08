@@ -4,21 +4,24 @@ import android.content.Context
 import com.aiutil.videoplayer.files.VideoScanner
 import com.aiutil.videoplayer.model.PlayerSettings
 import com.aiutil.videoplayer.model.SubtitleCue
+import com.aiutil.videoplayer.model.TranslationEngineMode
 import com.aiutil.videoplayer.model.VideoItem
 import com.aiutil.videoplayer.util.SubtitleParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * 동영상 자막 로딩, 실시간 AI 번역, 오디오 기반 자막 생성 및 SRT 내보내기를 조율한다.
+ * 동영상 자막 로딩, 점진 생성 자막 실시간 리로드, 무료 온디바이스/하이브리드 AI 번역 및 SRT 내보내기를 조율한다.
  */
 class AiSubtitleController(
     private val context: Context,
@@ -27,8 +30,13 @@ class AiSubtitleController(
 ) {
 
     companion object {
-        private const val AUDIO_WINDOW_MS = 8_000L
+        private const val AUDIO_WINDOW_MS = 18_000L
+        private const val PREFETCH_WINDOWS_AHEAD = 2
+        private const val EXTERNAL_BATCH_SIZE = 40
+        private const val COMPANION_POLL_MS = 3_000L
     }
+
+    private val onDeviceStt by lazy { OnDeviceSttEngine(context.applicationContext) }
 
     private val _cues = MutableStateFlow<List<SubtitleCue>>(emptyList())
     val cues: StateFlow<List<SubtitleCue>> = _cues.asStateFlow()
@@ -53,9 +61,11 @@ class AiSubtitleController(
     private var currentVideo: VideoItem? = null
     private var translateJob: Job? = null
     private var transcribeJob: Job? = null
+    private var companionWatchJob: Job? = null
     private val transcribedWindowStarts = HashSet<Long>()
     private var activeTranscribeWindowStart: Long? = null
     private var hasExternalSubtitleFile = false
+    private var loadedSubtitleIsPreTranslatedKo = false
     private var latestPositionMs = 0L
     private var lastLiveTranslatedSource = ""
 
@@ -63,9 +73,11 @@ class AiSubtitleController(
         currentVideo = video
         translateJob?.cancel()
         transcribeJob?.cancel()
+        companionWatchJob?.cancel()
         transcribedWindowStarts.clear()
         activeTranscribeWindowStart = null
         hasExternalSubtitleFile = false
+        loadedSubtitleIsPreTranslatedKo = false
         latestPositionMs = 0L
         _cues.value = emptyList()
         _activeCue.value = null
@@ -78,11 +90,18 @@ class AiSubtitleController(
             val companion = VideoScanner.findCompanionSubtitles(video.path).firstOrNull()
             if (companion != null) {
                 loadSubtitleFile(companion, settings)
+                startWatchingCompanionFile(video, companion, settings)
             } else {
                 _loadedSubtitleName.value = null
+                startWatchingForNewCompanionFile(video, settings)
                 if (settings.aiTranslateEnabled && settings.autoTranscribeNoSubtitle) {
-                    if (settings.geminiApiKey.isNotBlank()) {
-                        _statusText.value = "자막 없음 · Gemini AI 오디오 실시간 번역 대기"
+                    val hasOnDevice = OnDeviceModelManager.isInstalled(context)
+                    if (hasOnDevice || settings.geminiApiKey.isNotBlank()) {
+                        _statusText.value = if (hasOnDevice) {
+                            "자막 없음 · 무료 온디바이스 AI 자막 대기"
+                        } else {
+                            "자막 없음 · Gemini AI 오디오 실시간 번역 대기"
+                        }
                         withContext(Dispatchers.Main) {
                             maybeTranscribeWindow(
                                 video = video,
@@ -92,10 +111,47 @@ class AiSubtitleController(
                             )
                         }
                     } else {
-                        _statusText.value = "무자막 음성 번역: 설정(⚙️)에서 Gemini API 키를 입력해 주세요"
+                        _statusText.value = "무자막 번역: 설정(⚙️)에서 무료 모델 받기 또는 Gemini 키 입력"
                     }
                 } else {
                     _statusText.value = ""
+                }
+            }
+        }
+    }
+
+    /** 다운로더/사전 번역이 점진적으로 저장 중인 `.ko.srt` 파일이 늘어나면 자동으로 리로드한다. */
+    private fun startWatchingCompanionFile(video: VideoItem, file: File, settings: PlayerSettings) {
+        companionWatchJob?.cancel()
+        companionWatchJob = scope.launch(Dispatchers.IO) {
+            var lastStamp = "${file.length()}:${file.lastModified()}"
+            repeat(120) {
+                delay(COMPANION_POLL_MS)
+                if (!isActive || currentVideo?.id != video.id) return@launch
+                if (!file.exists()) return@repeat
+                val stamp = "${file.length()}:${file.lastModified()}"
+                if (stamp != lastStamp) {
+                    lastStamp = stamp
+                    loadSubtitleFile(file, settings)
+                }
+            }
+        }
+    }
+
+    /** 재생 시작 시점에 아직 없던 동반 `.ko.srt` 파일이 백그라운드에서 생성되면 즉시 로드한다. */
+    private fun startWatchingForNewCompanionFile(video: VideoItem, settings: PlayerSettings) {
+        if (video.path.isBlank()) return
+        companionWatchJob?.cancel()
+        companionWatchJob = scope.launch(Dispatchers.IO) {
+            repeat(60) {
+                delay(COMPANION_POLL_MS)
+                if (!isActive || currentVideo?.id != video.id) return@launch
+                val found = VideoScanner.findCompanionSubtitles(video.path).firstOrNull()
+                if (found != null && found.length() > 16L) {
+                    transcribeJob?.cancel()
+                    loadSubtitleFile(found, settings)
+                    startWatchingCompanionFile(video, found, settings)
+                    return@launch
                 }
             }
         }
@@ -107,16 +163,21 @@ class AiSubtitleController(
                 SubtitleParser.parseAuto(file.readText(Charsets.UTF_8), file.extension)
             }.getOrDefault(emptyList())
         }
+        val isPreKo = LanguageFilter.isPreTranslatedKoreanSubtitleFile(file.name)
         hasExternalSubtitleFile = parsed.isNotEmpty()
+        loadedSubtitleIsPreTranslatedKo = isPreKo
         _cues.value = parsed
+        _activeCue.value = if (parsed.isNotEmpty()) {
+            SubtitleParser.findActiveCue(parsed, latestPositionMs, _syncOffsetMs.value)
+        } else null
         _loadedSubtitleName.value = file.name
-        _statusText.value = if (parsed.isEmpty()) {
-            "자막 파일을 읽을 수 없습니다."
-        } else {
-            "자막 로드됨 (${parsed.size}줄)"
+        _statusText.value = when {
+            parsed.isEmpty() -> "자막 파일을 읽을 수 없습니다."
+            isPreKo -> "한국어 자막 로드됨 (${parsed.size}줄)"
+            else -> "자막 로드됨 (${parsed.size}줄)"
         }
-        if (parsed.isNotEmpty() && settings.aiTranslateEnabled) {
-            pretranslateAround(0L, settings)
+        if (parsed.isNotEmpty() && settings.aiTranslateEnabled && !isPreKo) {
+            pretranslateAround(latestPositionMs, settings)
         }
     }
 
@@ -168,7 +229,8 @@ class AiSubtitleController(
 
         // 외부 자막 파일(.srt/.vtt/.ass)이 있을 때는 기존 자막 줄 배치 번역만 수행
         if (hasExternalSubtitleFile) {
-            if (settings.aiTranslateEnabled &&
+            if (!loadedSubtitleIsPreTranslatedKo &&
+                settings.aiTranslateEnabled &&
                 active != null &&
                 active.translatedText.isNullOrBlank() &&
                 translateJob?.isActive != true
@@ -178,7 +240,6 @@ class AiSubtitleController(
             return
         }
 
-        // 자막 파일/트랙이 없는 경우 오디오 청크 기반 실시간 AI 음성 인식·번역 수행
         val video = currentVideo ?: return
         if (!settings.aiTranslateEnabled ||
             !settings.autoTranscribeNoSubtitle ||
@@ -186,8 +247,10 @@ class AiSubtitleController(
         ) {
             return
         }
-        if (settings.geminiApiKey.isBlank()) {
-            _statusText.value = "무자막 음성 번역: 설정(⚙️)에서 Gemini API 키를 입력해 주세요"
+
+        val hasOnDevice = OnDeviceModelManager.isInstalled(context)
+        if (!hasOnDevice && settings.geminiApiKey.isBlank()) {
+            _statusText.value = "무자막 번역: 설정(⚙️)에서 무료 모델 받기 또는 Gemini 키 입력"
             return
         }
 
@@ -200,21 +263,25 @@ class AiSubtitleController(
                 interruptIfDifferent = true,
             )
         } else if (isPlaying) {
-            // 현재 구간 전사가 이미 완료되었으면 다음 구간을 선행 프리페치해 대사 공백 방지
-            val nextWindow = currentWindow + AUDIO_WINDOW_MS
-            if (!transcribedWindowStarts.contains(nextWindow)) {
-                maybeTranscribeWindow(
-                    video = video,
-                    windowStart = nextWindow,
-                    settings = settings,
-                    interruptIfDifferent = false,
-                )
+            for (ahead in 1..PREFETCH_WINDOWS_AHEAD) {
+                val nextWindow = currentWindow + AUDIO_WINDOW_MS * ahead
+                if (!transcribedWindowStarts.contains(nextWindow) &&
+                    (video.durationMs <= 0L || nextWindow < video.durationMs)
+                ) {
+                    maybeTranscribeWindow(
+                        video = video,
+                        windowStart = nextWindow,
+                        settings = settings,
+                        interruptIfDifferent = false,
+                    )
+                    break
+                }
             }
         }
     }
 
     fun pretranslateAround(positionMs: Long, settings: PlayerSettings) {
-        if (!settings.aiTranslateEnabled) return
+        if (!settings.aiTranslateEnabled || loadedSubtitleIsPreTranslatedKo) return
         val currentList = _cues.value
         if (currentList.isEmpty()) return
 
@@ -223,7 +290,7 @@ class AiSubtitleController(
             _statusText.value = "AI 번역 중..."
             val startIdx = currentList.indexOfFirst { it.endMs >= positionMs - 2_000L }
                 .coerceAtLeast(0)
-            val endIdx = (startIdx + 18).coerceAtMost(currentList.size)
+            val endIdx = (startIdx + EXTERNAL_BATCH_SIZE).coerceAtMost(currentList.size)
             val targets = (startIdx until endIdx).filter { currentList[it].translatedText.isNullOrBlank() }
 
             if (targets.isNotEmpty()) {
@@ -266,26 +333,84 @@ class AiSubtitleController(
         activeTranscribeWindowStart = normalizedStart
         transcribeJob = scope.launch {
             try {
-                _statusText.value = "AI 오디오 인식·번역 중..."
-                val wav = AudioChunkExtractor.extractWavChunk(
-                    context = context,
-                    uriString = video.uri,
-                    filePath = video.path,
-                    startMs = normalizedStart,
-                    durationMs = AUDIO_WINDOW_MS,
-                )
-                if (wav == null) {
-                    _statusText.value = "오디오 추출 불가"
-                    return@launch
-                }
-                val segments = engine.transcribeAndTranslateAudio(
-                    wavBytes = wav,
-                    targetLangCode = settings.targetLangCode,
-                    geminiApiKey = settings.geminiApiKey,
-                )
-                if (segments.isNotEmpty()) {
+                val hasOnDevice = OnDeviceModelManager.isInstalled(context)
+                val newCues: List<SubtitleCue> = if (hasOnDevice) {
+                    _statusText.value = "무료 온디바이스 AI 인식·번역 중..."
+                    val samples = AudioChunkExtractor.extractFloatPcmChunk(
+                        context = context,
+                        uriString = video.uri,
+                        filePath = video.path,
+                        startMs = normalizedStart,
+                        durationMs = AUDIO_WINDOW_MS,
+                    )
+                    if (samples == null) {
+                        _statusText.value = "오디오 추출 불가"
+                        return@launch
+                    }
+                    val speechSegs = onDeviceStt.transcribeChunk(samples, normalizedStart)
+                    if (speechSegs.isEmpty()) {
+                        emptyList()
+                    } else {
+                        val trMode = if (settings.geminiApiKey.isNotBlank() &&
+                            settings.translationEngine != TranslationEngineMode.ML_KIT
+                        ) {
+                            TranslationEngineMode.AUTO
+                        } else {
+                            TranslationEngineMode.ML_KIT
+                        }
+                        val translated = engine.translateBatch(
+                            texts = speechSegs.map { it.text },
+                            targetLangCode = settings.targetLangCode,
+                            mode = trMode,
+                            geminiApiKey = settings.geminiApiKey,
+                        )
+                        val baseIdx = _cues.value.size + 1
+                        speechSegs.mapIndexed { idx, seg ->
+                            SubtitleCue(
+                                index = baseIdx + idx,
+                                startMs = seg.startMs,
+                                endMs = seg.endMs,
+                                originalText = seg.text,
+                                translatedText = translated.getOrNull(idx)?.ifBlank { seg.text } ?: seg.text,
+                            )
+                        }
+                    }
+                } else {
+                    _statusText.value = "Gemini AI 오디오 인식·번역 중..."
+                    val m4a = AudioChunkExtractor.extractM4aChunk(
+                        context = context,
+                        uriString = video.uri,
+                        filePath = video.path,
+                        startMs = normalizedStart,
+                        durationMs = AUDIO_WINDOW_MS,
+                    )
+                    val (audioBytes, mime) = if (m4a != null) {
+                        m4a to "audio/mp4"
+                    } else {
+                        val wav = AudioChunkExtractor.extractWavChunk(
+                            context = context,
+                            uriString = video.uri,
+                            filePath = video.path,
+                            startMs = normalizedStart,
+                            durationMs = AUDIO_WINDOW_MS,
+                            maxDurationMs = AUDIO_WINDOW_MS,
+                            maxDecodeWallMs = 10_000L,
+                        )
+                        if (wav == null) {
+                            _statusText.value = "오디오 추출 불가"
+                            return@launch
+                        }
+                        wav to "audio/wav"
+                    }
+                    val segments = engine.transcribeAndTranslateAudio(
+                        wavBytes = audioBytes,
+                        targetLangCode = settings.targetLangCode,
+                        geminiApiKey = settings.geminiApiKey,
+                        mimeType = mime,
+                        durationHintMs = AUDIO_WINDOW_MS,
+                    )
                     val baseIdx = _cues.value.size + 1
-                    val newCues = segments.mapIndexed { idx, seg ->
+                    segments.mapIndexed { idx, seg ->
                         SubtitleCue(
                             index = baseIdx + idx,
                             startMs = normalizedStart + seg.startOffsetMs,
@@ -294,6 +419,9 @@ class AiSubtitleController(
                             translatedText = seg.translatedText,
                         )
                     }
+                }
+
+                if (newCues.isNotEmpty()) {
                     val merged = (_cues.value + newCues).sortedBy { it.startMs }
                     _cues.value = merged
                     _activeCue.value = SubtitleParser.findActiveCue(merged, latestPositionMs, _syncOffsetMs.value)
@@ -302,14 +430,14 @@ class AiSubtitleController(
                     _statusText.value = "AI 음성 인식 대기 중"
                 }
 
-                // 현재 위치 바로 다음 구간(최대 1윈도우 앞)만 연속 선행 전사
+                // 현재 위치 기준 최대 PREFETCH_WINDOWS_AHEAD(36초 앞)까지 선행 전사
                 val nextWindow = normalizedStart + AUDIO_WINDOW_MS
                 if (currentVideo?.id == video.id &&
                     !hasExternalSubtitleFile &&
                     settings.aiTranslateEnabled &&
                     settings.autoTranscribeNoSubtitle &&
-                    settings.geminiApiKey.isNotBlank() &&
-                    nextWindow <= latestPositionMs + AUDIO_WINDOW_MS &&
+                    (hasOnDevice || settings.geminiApiKey.isNotBlank()) &&
+                    nextWindow <= latestPositionMs + AUDIO_WINDOW_MS * PREFETCH_WINDOWS_AHEAD &&
                     !transcribedWindowStarts.contains(nextWindow) &&
                     (video.durationMs <= 0L || nextWindow < video.durationMs)
                 ) {
@@ -351,6 +479,8 @@ class AiSubtitleController(
     fun release() {
         translateJob?.cancel()
         transcribeJob?.cancel()
+        companionWatchJob?.cancel()
         engine.close()
+        onDeviceStt.release()
     }
 }

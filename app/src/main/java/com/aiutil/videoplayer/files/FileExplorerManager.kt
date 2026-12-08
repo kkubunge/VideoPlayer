@@ -213,6 +213,7 @@ object FileExplorerManager {
         fallbackUris: List<String> = emptyList(),
     ): Result<Int> = runCatching {
         var deletedCount = 0
+        val pendingCompanions = ArrayList<File>()
         for (target in targets) {
             if (!target.exists()) continue
             val companions = if (target.isFile && VideoScanner.isVideoFile(target)) {
@@ -224,8 +225,10 @@ object FileExplorerManager {
                 (context != null && deleteViaMediaStore(context, target.absolutePath))
             if (deleted) {
                 deletedCount++
-                companions.forEach { runCatching { it.delete() } }
+                companions.forEach { deleteCompanionFile(it, context) }
                 if (context != null) removeFromMediaStore(context, target.absolutePath)
+            } else {
+                pendingCompanions.addAll(companions)
             }
         }
         if (deletedCount == 0 && context != null) {
@@ -236,11 +239,23 @@ object FileExplorerManager {
                     if (rows > 0) deletedCount++
                 }
             }
+            if (deletedCount > 0) {
+                pendingCompanions.forEach { deleteCompanionFile(it, context) }
+            }
         }
         check(deletedCount > 0 || targets.isEmpty()) {
             "파일을 삭제할 수 없습니다. '모든 파일 접근' 권한을 허용해 주세요."
         }
         deletedCount
+    }
+
+    private fun deleteCompanionFile(sub: File, context: Context?) {
+        if (!sub.exists()) return
+        val deleted = runCatching { sub.delete() }.getOrDefault(false) ||
+            (context != null && deleteViaMediaStore(context, sub.absolutePath))
+        if (deleted && context != null) {
+            removeFromMediaStore(context, sub.absolutePath)
+        }
     }
 
     fun uniqueDestination(dir: File, desiredName: String): File {

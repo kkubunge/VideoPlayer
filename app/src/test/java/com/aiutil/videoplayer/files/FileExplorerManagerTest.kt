@@ -211,4 +211,18 @@ class FileExplorerManagerTest {
             VideoScanner.groupByFolder(allFolderItems, SortOrder.DURATION_ASC).map { it.name },
         )
     }
+
+    @Test
+    fun `deleteEntries removes companion ko srt subtitle together with video`() {
+        val dir = FileExplorerManager.createFolder(tempFolder.root, "SubDelete").getOrThrow()
+        val videoFile = File(dir, "sample.mp4").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val koSrt = File(dir, "sample.ko.srt").apply { writeText("1\n00:00:01,000 --> 00:00:02,000\n안녕") }
+        val otherSrt = File(dir, "other.ko.srt").apply { writeText("keep") }
+
+        val deleted = FileExplorerManager.deleteEntries(listOf(videoFile)).getOrThrow()
+        assertEquals(1, deleted)
+        assertFalse(videoFile.exists())
+        assertFalse(koSrt.exists())
+        assertTrue(otherSrt.exists())
+    }
 }

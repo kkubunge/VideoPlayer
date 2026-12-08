@@ -6,10 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ContentValues
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -20,6 +18,7 @@ import androidx.core.app.NotificationCompat
 import com.aiutil.videoplayer.App
 import com.aiutil.videoplayer.files.VideoScanner
 import com.aiutil.videoplayer.model.SubtitleCue
+import com.aiutil.videoplayer.model.TranslationEngineMode
 import com.aiutil.videoplayer.ui.MainActivity
 import com.aiutil.videoplayer.util.SubtitleParser
 import kotlinx.coroutines.CancellationException
@@ -35,9 +34,9 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 다운로더 등 외부 앱에서 새 영상 저장이 끝났을 때 호출되어,
- * 백그라운드에서 영상 언어를 판별하고 한국어가 아니면 전체 구간을 미리 번역해
- * 동반 `.ko.srt` 자막 파일로 저장하는 포그라운드 서비스.
+ * 백그라운드에서 영상 언어를 판별하고 일본어·중국어·영어 영상이면
+ * 무료 온디바이스 AI(Silero VAD + SenseVoice + ML Kit, 선택적 Gemini 문맥 보강)로
+ * 전체 구간을 미리 번역해 동반 `.ko.srt` 자막 파일로 점진 저장하는 포그라운드 서비스.
  */
 class PreTranslateService : Service() {
 
@@ -50,6 +49,7 @@ class PreTranslateService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val queue = Channel<Request>(Channel.UNLIMITED)
     private val engine = TranslationEngine()
+    private val onDeviceStt by lazy { OnDeviceSttEngine(applicationContext) }
     private val pendingCount = AtomicInteger(0)
     private var workerJob: Job? = null
     private var isForeground = false
@@ -99,6 +99,7 @@ class PreTranslateService : Service() {
         workerJob?.cancel()
         queue.close()
         engine.close()
+        onDeviceStt.release()
         scope.cancel()
         isForeground = false
         super.onDestroy()
@@ -139,103 +140,130 @@ class PreTranslateService : Service() {
         val targetLang = settings.targetLangCode.ifBlank { "ko" }.lowercase()
         val apiKey = settings.geminiApiKey.trim()
 
-        if (apiKey.isBlank()) {
+        val resolvedPath = resolveFilePath(req.displayPath)
+        val existingSubs = if (resolvedPath.isNotBlank()) VideoScanner.findCompanionSubtitles(resolvedPath) else emptyList()
+        if (existingSubs.any { LanguageFilter.isPreTranslatedKoreanSubtitleFile(it.name) }) {
+            Log.d(TAG, "이미 한국어 자막이 있어 사전 번역 생략: $resolvedPath")
+            return
+        }
+
+        // 기존 외국어 자막 파일이 있으면 오디오 전사 없이 텍스트만 1~3초 만에 번역
+        val foreignSub = existingSubs.firstOrNull()
+        if (foreignSub != null) {
+            val parsed = runCatching {
+                SubtitleParser.parseAuto(foreignSub.readText(Charsets.UTF_8), foreignSub.extension)
+            }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) {
+                val sample = parsed.take(5).joinToString(" ") { it.originalText }
+                val lang = engine.identifyLanguageCode(sample)
+                if (!LanguageFilter.isAllowedSourceLanguage(lang)) {
+                    showResultNotification(
+                        title = "사전 번역 건너뜀 · ${req.fileName}",
+                        text = "번역 대상 언어(일·중·영)가 아니어서 생략했습니다.",
+                    )
+                    return
+                }
+                updateProgressNotification("자막 파일 번역 중 · ${req.fileName}", 50, 100)
+                val translated = engine.translateBatch(
+                    texts = parsed.map { it.originalText },
+                    targetLangCode = targetLang,
+                    mode = if (apiKey.isNotBlank()) settings.translationEngine else TranslationEngineMode.ML_KIT,
+                    geminiApiKey = apiKey,
+                )
+                val merged = parsed.mapIndexed { idx, cue ->
+                    cue.copy(translatedText = translated.getOrNull(idx)?.ifBlank { cue.originalText } ?: cue.originalText)
+                }
+                val srtText = SubtitleParser.toSrt(merged, useTranslated = true)
+                val saved = saveOrUpdateSubtitleSrt(
+                    resolvedVideoPath = resolvedPath,
+                    displayPath = req.displayPath,
+                    fileName = req.fileName,
+                    targetLang = targetLang,
+                    srtContent = srtText,
+                    existingMediaStoreUri = null,
+                )
+                showResultNotification(
+                    title = "사전 번역 완료 (${merged.size}줄)",
+                    text = "${saved.first} 저장됨 · 바로 재생할 수 있습니다.",
+                )
+                return
+            }
+        }
+
+        updateProgressNotification("무료 AI 모델 확인 중 · ${req.fileName}", 0, 100)
+        OnDeviceModelManager.ensureModelsReady(applicationContext)
+
+        val collectedCues = ArrayList<SubtitleCue>()
+        var existingMediaStoreUri: Uri? = null
+        var lastSaveTimeMs = System.currentTimeMillis()
+        var lastSavedCount = 0
+
+        val translateMode = if (apiKey.isNotBlank() && settings.translationEngine != TranslationEngineMode.ML_KIT) {
+            TranslationEngineMode.AUTO
+        } else {
+            TranslationEngineMode.ML_KIT
+        }
+
+        val summary = onDeviceStt.transcribeFullVideoStream(
+            uriString = req.uriString,
+            filePath = resolvedPath,
+            onProgress = { frac ->
+                val pct = (frac * 100).toInt().coerceIn(0, 99)
+                updateProgressNotification(
+                    text = "무료 AI 자막 생성 중 ($pct% · ${collectedCues.size}줄) · ${req.fileName}",
+                    current = pct,
+                    total = 100,
+                )
+            },
+            onBatchReady = { batch ->
+                val translated = engine.translateBatch(
+                    texts = batch.map { it.text },
+                    targetLangCode = targetLang,
+                    mode = translateMode,
+                    geminiApiKey = apiKey,
+                )
+                batch.forEachIndexed { idx, seg ->
+                    val tr = translated.getOrNull(idx)?.ifBlank { seg.text } ?: seg.text
+                    collectedCues.add(
+                        SubtitleCue(
+                            index = collectedCues.size + 1,
+                            startMs = seg.startMs,
+                            endMs = seg.endMs,
+                            originalText = seg.text,
+                            translatedText = tr,
+                        )
+                    )
+                }
+                val now = System.currentTimeMillis()
+                if (collectedCues.size - lastSavedCount >= 10 || now - lastSaveTimeMs >= 20_000L) {
+                    lastSavedCount = collectedCues.size
+                    lastSaveTimeMs = now
+                    val srt = SubtitleParser.toSrt(collectedCues, useTranslated = true)
+                    val saved = saveOrUpdateSubtitleSrt(
+                        resolvedVideoPath = resolvedPath,
+                        displayPath = req.displayPath,
+                        fileName = req.fileName,
+                        targetLang = targetLang,
+                        srtContent = srt,
+                        existingMediaStoreUri = existingMediaStoreUri,
+                    )
+                    existingMediaStoreUri = saved.second
+                }
+            },
+        )
+
+        if (summary.skippedReason != null) {
             showResultNotification(
                 title = "사전 번역 건너뜀 · ${req.fileName}",
-                text = "꺼벙이플레이어 설정에서 Gemini API 키를 입력해 주세요.",
+                text = summary.skippedReason,
             )
             return
-        }
-
-        val resolvedPath = resolveFilePath(req.displayPath)
-        if (resolvedPath.isNotBlank() && VideoScanner.findCompanionSubtitles(resolvedPath).isNotEmpty()) {
-            Log.d(TAG, "이미 자막이 있어 사전 번역 생략: $resolvedPath")
-            return
-        }
-
-        val durationMs = queryDurationMs(req.uriString, resolvedPath)
-        if (durationMs <= 0L) {
-            showResultNotification(
-                title = "사전 번역 실패 · ${req.fileName}",
-                text = "영상 길이를 읽을 수 없어 번역을 진행하지 못했습니다.",
-            )
-            return
-        }
-
-        val totalChunks = ((durationMs + CHUNK_DURATION_MS - 1L) / CHUNK_DURATION_MS)
-            .toInt()
-            .coerceAtLeast(1)
-
-        val collectedCues = mutableListOf<SubtitleCue>()
-        var languageVerified = false
-        var speechChunksChecked = 0
-
-        for (chunkIndex in 0 until totalChunks) {
-            val startMs = chunkIndex * CHUNK_DURATION_MS
-            val remainMs = (durationMs - startMs).coerceAtLeast(2_000L)
-            val chunkLenMs = minOf(CHUNK_DURATION_MS, remainMs)
-
-            updateProgressNotification(
-                text = if (!languageVerified) {
-                    "언어 확인 중 (${chunkIndex + 1}/$totalChunks) · ${req.fileName}"
-                } else {
-                    "한국어 자막 번역 중 (${chunkIndex + 1}/$totalChunks) · ${req.fileName}"
-                },
-                current = chunkIndex,
-                total = totalChunks,
-            )
-
-            val wav = AudioChunkExtractor.extractWavChunk(
-                context = this,
-                uriString = req.uriString,
-                filePath = resolvedPath,
-                startMs = startMs,
-                durationMs = chunkLenMs,
-                maxDurationMs = CHUNK_DURATION_MS,
-                maxDecodeWallMs = MAX_PRETRANSLATE_DECODE_MS,
-            ) ?: continue
-
-            val segments = engine.transcribeAndTranslateAudio(
-                wavBytes = wav,
-                targetLangCode = targetLang,
-                geminiApiKey = apiKey,
-            )
-            if (segments.isEmpty()) continue
-
-            if (!languageVerified) {
-                speechChunksChecked++
-                val sampleOriginal = segments.joinToString(" ") { it.originalText.trim() }.trim()
-                if (sampleOriginal.length >= 6 || speechChunksChecked >= MAX_LANG_CHECK_CHUNKS) {
-                    val alreadyTargetLang = isAlreadyTargetLanguage(sampleOriginal, targetLang)
-                    if (alreadyTargetLang) {
-                        showResultNotification(
-                            title = "사전 번역 건너뜀 · ${req.fileName}",
-                            text = "한국어 영상으로 확인되어 자막 번역을 생략했습니다.",
-                        )
-                        return
-                    }
-                    languageVerified = true
-                }
-            }
-
-            val baseIdx = collectedCues.size + 1
-            segments.forEachIndexed { idx, seg ->
-                collectedCues.add(
-                    SubtitleCue(
-                        index = baseIdx + idx,
-                        startMs = startMs + seg.startOffsetMs,
-                        endMs = startMs + seg.endOffsetMs,
-                        originalText = seg.originalText,
-                        translatedText = seg.translatedText,
-                    )
-                )
-            }
         }
 
         if (collectedCues.isEmpty()) {
             showResultNotification(
                 title = "사전 번역 결과 없음 · ${req.fileName}",
-                text = "인식된 대사가 없어 자막 파일을 만들지 않았습니다.",
+                text = "인식된 일·중·영 대사가 없어 자막 파일을 만들지 않았습니다.",
             )
             return
         }
@@ -244,31 +272,19 @@ class PreTranslateService : Service() {
             .sortedBy { it.startMs }
             .mapIndexed { idx, cue -> cue.copy(index = idx + 1) }
         val srtText = SubtitleParser.toSrt(sorted, useTranslated = true)
-        val savedName = saveSubtitleSrt(
+        val saved = saveOrUpdateSubtitleSrt(
             resolvedVideoPath = resolvedPath,
             displayPath = req.displayPath,
             fileName = req.fileName,
             targetLang = targetLang,
             srtContent = srtText,
+            existingMediaStoreUri = existingMediaStoreUri,
         )
 
         showResultNotification(
             title = "사전 번역 완료 (${sorted.size}줄)",
-            text = "$savedName 저장됨 · 바로 재생할 수 있습니다.",
+            text = "${saved.first} 저장됨 · 바로 재생할 수 있습니다.",
         )
-    }
-
-    private suspend fun isAlreadyTargetLanguage(sample: String, targetLang: String): Boolean {
-        if (sample.isBlank()) return false
-        if (targetLang == "ko") {
-            val letters = sample.filter { it.isLetter() }
-            if (letters.isNotEmpty()) {
-                val hangulCount = letters.count { it in '\uAC00'..'\uD7A3' }
-                if (hangulCount.toFloat() / letters.length >= 0.4f) return true
-            }
-        }
-        val detected = engine.identifyLanguageCode(sample)
-        return detected.equals(targetLang, ignoreCase = true)
     }
 
     private fun resolveFilePath(displayPath: String): String {
@@ -277,36 +293,18 @@ class PreTranslateService : Service() {
         return File(Environment.getExternalStorageDirectory(), displayPath).absolutePath
     }
 
-    private fun queryDurationMs(uriString: String, filePath: String): Long {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            if (filePath.isNotBlank() && File(filePath).canRead()) {
-                retriever.setDataSource(filePath)
-            } else if (uriString.isNotBlank()) {
-                retriever.setDataSource(this, Uri.parse(uriString))
-            } else {
-                return 0L
-            }
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-        } catch (t: Throwable) {
-            Log.w(TAG, "영상 길이 조회 실패", t)
-            0L
-        } finally {
-            runCatching { retriever.release() }
-        }
-    }
-
-    private fun saveSubtitleSrt(
+    private fun saveOrUpdateSubtitleSrt(
         resolvedVideoPath: String,
         displayPath: String,
         fileName: String,
         targetLang: String,
         srtContent: String,
-    ): String {
+        existingMediaStoreUri: Uri?,
+    ): Pair<String, Uri?> {
         val baseName = fileName.substringBeforeLast('.', fileName).ifBlank { "subtitle" }
         val srtFileName = "$baseName.$targetLang.srt"
 
-        // 1순위: 영상 파일과 같은 폴더에 직접 저장 (MANAGE_EXTERNAL_STORAGE 권한 보유 시)
+        // 1순위: 영상 파일과 같은 폴더에 직접 덮어쓰기 (MANAGE_EXTERNAL_STORAGE 권한 보유 시)
         if (resolvedVideoPath.isNotBlank()) {
             val dir = File(resolvedVideoPath).parentFile
             if (dir != null && (dir.exists() || dir.mkdirs())) {
@@ -315,12 +313,23 @@ class PreTranslateService : Service() {
                     direct.writeText(srtContent, Charsets.UTF_8)
                     true
                 }.getOrDefault(false)
-                if (wrote) return srtFileName
+                if (wrote) return srtFileName to existingMediaStoreUri
             }
         }
 
-        // 2순위: Android 10+ MediaStore Files를 통해 같은 상대 경로에 저장
+        // 2순위: Android 10+ MediaStore Files 동일 Uri 덮어쓰기 또는 생성
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val bytes = srtContent.toByteArray(Charsets.UTF_8)
+            if (existingMediaStoreUri != null) {
+                val updated = runCatching {
+                    contentResolver.openOutputStream(existingMediaStoreUri, "wt")?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                    } != null
+                }.getOrDefault(false)
+                if (updated) return srtFileName to existingMediaStoreUri
+            }
+
             val relDir = displayPath.substringBeforeLast('/', "${Environment.DIRECTORY_MOVIES}/꺼벙이 다운로더")
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, srtFileName)
@@ -331,9 +340,10 @@ class PreTranslateService : Service() {
             val uri = contentResolver.insert(collection, values)
             if (uri != null) {
                 contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(srtContent.toByteArray(Charsets.UTF_8))
+                    out.write(bytes)
+                    out.flush()
                 }
-                return srtFileName
+                return srtFileName to uri
             }
         }
 
@@ -349,7 +359,7 @@ class PreTranslateService : Service() {
             "AI 사전 자막 번역",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "다운로드 완료된 외국어 영상의 한국어 자막을 백그라운드에서 미리 생성합니다."
+            description = "일본어·중국어·영어 영상의 한국어 자막을 백그라운드에서 무료로 생성합니다."
             setShowBadge(false)
         }
         mgr.createNotificationChannel(channel)
@@ -397,7 +407,7 @@ class PreTranslateService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
-            .setContentTitle("꺼벙이플레이어 AI 사전 번역")
+            .setContentTitle("꺼벙이플레이어 무료 AI 사전 번역")
             .setContentText(text)
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -432,11 +442,6 @@ class PreTranslateService : Service() {
         private const val CHANNEL_ID = "ai_pre_translate"
         private const val NOTIFICATION_ID = 4201
         private const val RESULT_NOTIFICATION_BASE_ID = 4300
-
-        /** 구간당 45초 단위로 오디오를 쪼개 Gemini API 호출 횟수와 문맥 품질의 균형을 맞춘다. */
-        private const val CHUNK_DURATION_MS = 45_000L
-        private const val MAX_PRETRANSLATE_DECODE_MS = 20_000L
-        private const val MAX_LANG_CHECK_CHUNKS = 2
 
         const val ACTION_PRE_TRANSLATE = "com.aiutil.videoplayer.action.PRE_TRANSLATE"
         const val ACTION_CANCEL = "com.aiutil.videoplayer.action.CANCEL_PRE_TRANSLATE"

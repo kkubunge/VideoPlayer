@@ -9,8 +9,13 @@ import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -52,6 +57,8 @@ class TranslationEngine {
     private val translatorLock = Mutex()
     private val translators = HashMap<String, Translator>()
     private val languageIdentifier by lazy { LanguageIdentification.getClient() }
+    private val parallelLimiter = Semaphore(4)
+    internal val endpointCache = GeminiEndpointCache()
 
     data class TranscribedSubtitle(
         val startOffsetMs: Long,
@@ -72,7 +79,7 @@ class TranslationEngine {
         cache[cacheKey]?.let { return it }
 
         val detectedLang = detectLanguage(clean)
-        if (detectedLang == targetLangCode.lowercase()) {
+        if (!LanguageFilter.isAllowedSourceLanguage(detectedLang) || detectedLang == targetLangCode.lowercase()) {
             cache[cacheKey] = clean
             return clean
         }
@@ -118,9 +125,10 @@ class TranslationEngine {
     ): List<String> {
         if (texts.isEmpty()) return emptyList()
 
-        // Gemini API가 활성화되어 있으면 한 번의 요청으로 문맥을 살려 일괄 번역
+        // Gemini API가 활성화되어 있고 429 쿨다운 중이 아니면 한 번의 요청으로 문맥을 살려 일괄 번역
         if ((mode == TranslationEngineMode.GEMINI || mode == TranslationEngineMode.AUTO) &&
-            geminiApiKey.isNotBlank()
+            geminiApiKey.isNotBlank() &&
+            !endpointCache.isInCooldown()
         ) {
             val uncachedIndices = ArrayList<Int>()
             val results = MutableList(texts.size) { "" }
@@ -133,7 +141,13 @@ class TranslationEngine {
                 } else if (hit != null) {
                     results[index] = hit
                 } else {
-                    uncachedIndices.add(index)
+                    val detected = LanguageFilter.inferLangFromUnicode(clean)
+                    if (detected.isNotEmpty() && !LanguageFilter.isAllowedSourceLanguage(detected)) {
+                        results[index] = clean
+                        cache[key] = clean
+                    } else {
+                        uncachedIndices.add(index)
+                    }
                 }
             }
             if (uncachedIndices.isNotEmpty()) {
@@ -153,30 +167,45 @@ class TranslationEngine {
             }
         }
 
-        return texts.map { translateText(it, targetLangCode, mode, geminiApiKey) }
+        // 온디바이스 ML Kit / 웹 폴백 시 최대 4개 코루틴으로 병렬 배치 처리
+        return coroutineScope {
+            texts.map { line ->
+                async(Dispatchers.IO) {
+                    parallelLimiter.withPermit {
+                        translateText(line, targetLangCode, mode, geminiApiKey)
+                    }
+                }
+            }.awaitAll()
+        }
     }
 
     /**
-     * 자막이 없는 영상의 오디오 WAV 청크를 Gemini 멀티모달 모델로 음성 인식 + 번역한다.
+     * 자막이 없는 영상의 오디오 청크(WAV 또는 M4A)를 Gemini 멀티모달 모델로 음성 인식 + 번역한다.
+     * 일본어(ja)·중국어(zh)·영어(en)만 번역 대상이며 기타 언어는 []를 반환한다.
      */
     suspend fun transcribeAndTranslateAudio(
         wavBytes: ByteArray,
         targetLangCode: String,
         geminiApiKey: String,
+        mimeType: String = "audio/wav",
+        durationHintMs: Long? = null,
     ): List<TranscribedSubtitle> = withContext(Dispatchers.IO) {
-        if (geminiApiKey.isBlank() || wavBytes.size <= 44) return@withContext emptyList()
+        if (geminiApiKey.isBlank() || wavBytes.size <= 44 || endpointCache.isInCooldown()) {
+            return@withContext emptyList()
+        }
         runCatching {
-            val clipDurationMs = ((wavBytes.size - 44).coerceAtLeast(0) / 32L).coerceAtLeast(1_000L)
+            val clipDurationMs = durationHintMs?.coerceAtLeast(1_000L)
+                ?: ((wavBytes.size - 44).coerceAtLeast(0) / 32L).coerceAtLeast(1_000L)
             val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
             val prompt = """
                 Listen to this video audio segment (duration: ${clipDurationMs}ms).
-                1. Transcribe spoken dialogue accurately in its original language.
+                1. Only transcribe spoken dialogue if it is Japanese ("ja"), Chinese ("zh"), or English ("en").
+                   If the speech is Korean or any other language, or if there is only silence/music, return [].
                 2. Translate each dialogue line naturally into target language code "$targetLangCode".
                 3. Return ONLY a JSON array of objects with fields:
                    "startMs" and "endMs" must be integer milliseconds between 0 and $clipDurationMs (NOT seconds),
                    "original" (string),
                    "translated" (string).
-                If there is only silence, music, or no speech, return [].
             """.trimIndent()
 
             val bodyJson = buildJsonObject {
@@ -190,7 +219,7 @@ class TranslationEngine {
                             add(buildJsonObject {
                                 // Vertex AI 및 Generative Language API 공통 호환을 위해 카멜케이스 필드 사용
                                 put("inlineData", buildJsonObject {
-                                    put("mimeType", "audio/wav")
+                                    put("mimeType", mimeType)
                                     put("data", base64Audio)
                                 })
                             })
@@ -217,17 +246,11 @@ class TranslationEngine {
         val sample = text.take(120)
         val mlDetected = runCatching {
             val tag = languageIdentifier.identifyLanguage(sample).await()
-            if (tag == "und" || tag.isBlank()) null else tag.substringBefore('-').lowercase()
-        }.getOrNull()
+            LanguageFilter.normalizeLangCode(tag)
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
         if (mlDetected != null) return mlDetected
 
-        // 간단한 유니코드 휴리스틱 보조 판별
-        return when {
-            sample.any { it in '\uAC00'..'\uD7A3' } -> "ko"
-            sample.any { it in '\u3040'..'\u30FF' } -> "ja"
-            sample.any { it in '\u4E00'..'\u9FFF' } -> "zh"
-            else -> "en"
-        }
+        return LanguageFilter.inferLangFromUnicode(sample).ifEmpty { "en" }
     }
 
     private suspend fun translateWithMlKit(
@@ -331,26 +354,39 @@ class TranslationEngine {
     }
 
     /**
-     * 설정된 우선순위에 따라 최신 Gemini 모델 및 엔드포인트를 순차 호출해 응답 텍스트를 반환한다.
+     * 설정된 우선순위에 따라 최신 Gemini 모델 및 엔드포인트를 호출하되,
+     * 성공한 엔드포인트를 캐싱하고 403/404는 10분 스킵, 429는 60초 쿨다운한다.
      */
     private fun callGeminiGenerateContent(bodyJson: String, rawApiKey: String): String? {
         val cleanKey = rawApiKey.trim()
-        if (cleanKey.isEmpty()) return null
+        if (cleanKey.isEmpty() || endpointCache.isInCooldown()) return null
+        val endpoints = resolveGeminiEndpoints(cleanKey)
         val mediaType = "application/json; charset=utf-8".toMediaType()
-        for (url in resolveGeminiEndpoints(cleanKey)) {
+        for (idx in endpointCache.orderedIndices(endpoints.size)) {
             val result = runCatching {
                 val request = Request.Builder()
-                    .url(url)
+                    .url(endpoints[idx])
                     .header("x-goog-api-key", cleanKey)
                     .post(bodyJson.toRequestBody(mediaType))
                     .build()
                 httpClient.newCall(request).execute().use { resp ->
+                    if (resp.code == 429) {
+                        endpointCache.markRateLimited()
+                        return null
+                    }
+                    if (resp.code == 403 || resp.code == 404) {
+                        endpointCache.markFailed(idx)
+                        return@use null
+                    }
                     if (!resp.isSuccessful) return@use null
                     val raw = resp.body?.string() ?: return@use null
                     extractGeminiText(raw)
                 }
             }.getOrNull()
-            if (!result.isNullOrBlank()) return result
+            if (!result.isNullOrBlank()) {
+                endpointCache.markSuccess(idx)
+                return result
+            }
         }
         return null
     }
@@ -377,6 +413,52 @@ class TranslationEngine {
         translators.values.forEach { runCatching { it.close() } }
         translators.clear()
         runCatching { languageIdentifier.close() }
+    }
+}
+
+/**
+ * Gemini 엔드포인트 성공 캐시 · 실패 스킵(10분) · 429 쿨다운(60초)을 관리한다.
+ */
+internal class GeminiEndpointCache(
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    @Volatile
+    private var preferredIndex: Int = 0
+
+    @Volatile
+    private var cooldownUntilMs: Long = 0L
+
+    private val failedUntilMs = ConcurrentHashMap<Int, Long>()
+
+    fun isInCooldown(): Boolean = clockMs() < cooldownUntilMs
+
+    fun orderedIndices(count: Int): List<Int> {
+        if (count <= 0) return emptyList()
+        val now = clockMs()
+        val candidates = ArrayList<Int>(count)
+        val pref = preferredIndex.coerceIn(0, count - 1)
+        if ((failedUntilMs[pref] ?: 0L) <= now) {
+            candidates.add(pref)
+        }
+        for (i in 0 until count) {
+            if (i != pref && (failedUntilMs[i] ?: 0L) <= now) {
+                candidates.add(i)
+            }
+        }
+        return candidates
+    }
+
+    fun markSuccess(index: Int) {
+        preferredIndex = index
+        failedUntilMs.remove(index)
+    }
+
+    fun markFailed(index: Int, ttlMs: Long = 600_000L) {
+        failedUntilMs[index] = clockMs() + ttlMs
+    }
+
+    fun markRateLimited(cooldownMs: Long = 60_000L) {
+        cooldownUntilMs = clockMs() + cooldownMs
     }
 }
 
