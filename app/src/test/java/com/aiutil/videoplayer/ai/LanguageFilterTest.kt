@@ -31,5 +31,25 @@ class LanguageFilterTest {
     fun `shouldSkipVideoEarly skips non-supported languages`() {
         assertTrue(LanguageFilter.shouldSkipVideoEarly(listOf("ko", "ko", "ko", "ko"), minSamples = 4))
         assertFalse(LanguageFilter.shouldSkipVideoEarly(listOf("ko", "en", "ko", "ko"), minSamples = 4))
+        assertFalse(LanguageFilter.shouldSkipVideoEarly(List(7) { "ko" }))
+        assertTrue(LanguageFilter.shouldSkipVideoEarly(List(8) { "ko" }))
+    }
+
+    @Test
+    fun `toRelativeMediaStoreDir strips external root path for MediaStore RELATIVE_PATH`() {
+        assertEquals(
+            "Movies/꺼벙이 다운로더",
+            PreTranslateService.toRelativeMediaStoreDir(
+                "/storage/emulated/0/Movies/꺼벙이 다운로더/video.mp4",
+                externalRootPath = "/storage/emulated/0",
+            ),
+        )
+        assertEquals(
+            "Download/Sub",
+            PreTranslateService.toRelativeMediaStoreDir(
+                "/sdcard/Download/Sub/clip.mp4",
+                externalRootPath = "/storage/emulated/0",
+            ),
+        )
     }
 }

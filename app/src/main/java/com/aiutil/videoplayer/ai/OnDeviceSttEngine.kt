@@ -125,14 +125,15 @@ class OnDeviceSttEngine(private val context: Context) {
                 if (seg.samples.size < 1600) continue
                 val decoded = decodeSingleSegment(rec, seg.samples) ?: continue
                 val (cleanText, lang) = decoded
-                if (lang.isNotEmpty()) langSamples.add(lang)
+                val substantiveLen = cleanText.count { !it.isWhitespace() }
+                if (lang.isNotEmpty() && substantiveLen >= 4) langSamples.add(lang)
 
                 if (!languageConfirmed) {
-                    if (LanguageFilter.shouldSkipVideoEarly(langSamples, minSamples = 4)) {
+                    if (LanguageFilter.shouldSkipVideoEarly(langSamples, minSamples = 8)) {
                         skippedEarly = true
                         return
                     }
-                    if (LanguageFilter.isAllowedSourceLanguage(lang)) {
+                    if (LanguageFilter.isAllowedSourceLanguage(lang) && substantiveLen >= 4) {
                         languageConfirmed = true
                     }
                 }

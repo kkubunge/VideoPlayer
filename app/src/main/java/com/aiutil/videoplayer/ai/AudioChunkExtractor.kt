@@ -3,6 +3,7 @@ package com.aiutil.videoplayer.ai
 import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
@@ -39,10 +40,8 @@ object AudioChunkExtractor {
         var codec: MediaCodec? = null
 
         try {
-            if (filePath.isNotBlank() && java.io.File(filePath).canRead()) {
-                extractor.setDataSource(filePath)
-            } else {
-                extractor.setDataSource(context, Uri.parse(uriString), null)
+            if (!setExtractorDataSource(extractor, context, filePath, uriString)) {
+                return@withContext null
             }
 
             var audioTrackIndex = -1
@@ -77,14 +76,7 @@ object AudioChunkExtractor {
             }
             var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
 
-            runCatching {
-                audioFormat.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-            }
-
-            codec = MediaCodec.createDecoderByType(mime).apply {
-                configure(audioFormat, null, null, 0)
-                start()
-            }
+            codec = createAudioDecoder(mime, audioFormat)
 
             val pcmMono16k = ByteArrayOutputStream()
             val bufferInfo = MediaCodec.BufferInfo()
@@ -211,11 +203,7 @@ object AudioChunkExtractor {
         var codec: MediaCodec? = null
         var totalSamples = 0L
         try {
-            if (filePath.isNotBlank() && File(filePath).canRead()) {
-                extractor.setDataSource(filePath)
-            } else if (uriString.isNotBlank()) {
-                extractor.setDataSource(context, Uri.parse(uriString), null)
-            } else {
+            if (!setExtractorDataSource(extractor, context, filePath, uriString)) {
                 return@withContext 0L
             }
 
@@ -246,18 +234,12 @@ object AudioChunkExtractor {
             } else 2
             var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
 
-            runCatching {
-                audioFormat.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-            }
-
-            codec = MediaCodec.createDecoderByType(mime).apply {
-                configure(audioFormat, null, null, 0)
-                start()
-            }
+            codec = createAudioDecoder(mime, audioFormat)
 
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
+            var tryAgainAfterEos = 0
             val emitBatchSize = VAD_WINDOW_SAMPLES * 32
             val accBuffer = FloatArray(emitBatchSize)
             var accPos = 0
@@ -285,7 +267,17 @@ object AudioChunkExtractor {
 
                 val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                 when {
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (inputDone) {
+                            tryAgainAfterEos++
+                            if (tryAgainAfterEos >= 80) {
+                                outputDone = true
+                            }
+                        }
+                    }
+
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        tryAgainAfterEos = 0
                         val outFmt = codec.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             inputSampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -299,6 +291,7 @@ object AudioChunkExtractor {
                     }
 
                     outIdx >= 0 -> {
+                        tryAgainAfterEos = 0
                         val outBuf = codec.getOutputBuffer(outIdx)
                         if (outBuf != null && bufferInfo.size > 0) {
                             outBuf.position(bufferInfo.offset)
@@ -364,11 +357,7 @@ object AudioChunkExtractor {
         var muxer: MediaMuxer? = null
         val tempFile = File.createTempFile("chunk_audio_", ".m4a", context.cacheDir)
         try {
-            if (filePath.isNotBlank() && File(filePath).canRead()) {
-                extractor.setDataSource(filePath)
-            } else if (uriString.isNotBlank()) {
-                extractor.setDataSource(context, Uri.parse(uriString), null)
-            } else {
+            if (!setExtractorDataSource(extractor, context, filePath, uriString)) {
                 return@withContext null
             }
 
@@ -566,5 +555,49 @@ object AudioChunkExtractor {
             putInt(pcmData.size)
         }.array()
         return header + pcmData
+    }
+
+    private fun setExtractorDataSource(
+        extractor: MediaExtractor,
+        context: Context,
+        filePath: String,
+        uriString: String,
+    ): Boolean {
+        if (filePath.isNotBlank() && File(filePath).canRead()) {
+            val ok = runCatching {
+                extractor.setDataSource(filePath)
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        if (uriString.isNotBlank()) {
+            return runCatching {
+                extractor.setDataSource(context, Uri.parse(uriString), null)
+                true
+            }.getOrDefault(false)
+        }
+        return false
+    }
+
+    private fun createAudioDecoder(mime: String, format: MediaFormat): MediaCodec {
+        runCatching {
+            return MediaCodec.createDecoderByType(mime).apply {
+                configure(format, null, null, 0)
+                start()
+            }
+        }
+        val infos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        for (info in infos) {
+            if (info.isEncoder) continue
+            if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+            val created = runCatching {
+                MediaCodec.createByCodecName(info.name).apply {
+                    configure(format, null, null, 0)
+                    start()
+                }
+            }.getOrNull()
+            if (created != null) return created
+        }
+        error("오디오 디코더($mime)를 초기화할 수 없습니다.")
     }
 }

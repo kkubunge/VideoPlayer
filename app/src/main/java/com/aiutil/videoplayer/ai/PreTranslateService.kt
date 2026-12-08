@@ -12,9 +12,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.aiutil.videoplayer.App
 import com.aiutil.videoplayer.files.VideoScanner
 import com.aiutil.videoplayer.model.SubtitleCue
@@ -59,7 +61,8 @@ sealed interface PreTranslateUiState {
 /**
  * 일본어·중국어·영어 영상을 무료 온디바이스 AI(Silero VAD + SenseVoice + ML Kit)로
  * 전사·번역해 동반 `.ko.srt` 자막 파일로 점진 저장한다.
- * 알림 권한이나 시스템 알림 없이 앱 내부([uiState])에서만 진행 현황을 표시한다.
+ * 알림 권한 팝업이나 완료 알림 없이 앱 내부([uiState])에서만 진행 현황을 표시하며,
+ * 화면 잠금 시에도 중단되지 않도록 PARTIAL_WAKE_LOCK + 무음 포그라운드 생존 유지를 적용한다.
  */
 class PreTranslateService : Service() {
 
@@ -72,59 +75,92 @@ class PreTranslateService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 외부 인텐트 호환용: startForegroundService로 호출됐을 때 OS 예외를 막기 위해 최소 알림만 붙였다가 즉시 인앱 워커에 위임하고 종료
+        if (intent?.action == ACTION_STOP_KEEP_ALIVE) {
+            stopForegroundCompat()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        ensureKeepAliveForeground()
+
+        when (intent?.action) {
+            ACTION_KEEP_ALIVE -> {
+                if (workerJob?.isActive != true) {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
+            }
+
+            ACTION_CANCEL -> {
+                cancelInApp()
+                stopForegroundCompat()
+                stopSelf()
+            }
+
+            else -> {
+                val uriString = intent?.getStringExtra(EXTRA_VIDEO_URI)
+                    ?: intent?.dataString
+                    ?: ""
+                val displayPath = intent?.getStringExtra(EXTRA_DISPLAY_PATH).orEmpty()
+                val fileName = intent?.getStringExtra(EXTRA_FILE_NAME).orEmpty()
+                    .ifBlank { displayPath.substringAfterLast('/') }
+                    .ifBlank { "동영상" }
+                if (uriString.isNotBlank() || displayPath.isNotBlank()) {
+                    enqueueInApp(applicationContext, uriString, displayPath, fileName)
+                } else if (workerJob?.isActive != true) {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun ensureKeepAliveForeground() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val mgr = getSystemService(NotificationManager::class.java)
             if (mgr != null && mgr.getNotificationChannel(CHANNEL_ID) == null) {
                 mgr.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ID, "AI 자막", NotificationManager.IMPORTANCE_MIN)
+                    NotificationChannel(CHANNEL_ID, "AI 자막 백그라운드 유지", NotificationManager.IMPORTANCE_MIN).apply {
+                        setShowBadge(false)
+                    }
                 )
             }
-            val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_menu_edit)
-                .setContentTitle("AI 자막 처리 중")
-                .build()
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-                } else {
-                    startForeground(NOTIFICATION_ID, notif)
-                }
+        }
+        val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_edit)
+            .setContentTitle("AI 자막 처리 중")
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .build()
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
             }
         }
+    }
 
-        if (intent?.action == ACTION_CANCEL) {
-            cancelInApp()
-        } else {
-            val uriString = intent?.getStringExtra(EXTRA_VIDEO_URI)
-                ?: intent?.dataString
-                ?: ""
-            val displayPath = intent?.getStringExtra(EXTRA_DISPLAY_PATH).orEmpty()
-            val fileName = intent?.getStringExtra(EXTRA_FILE_NAME).orEmpty()
-                .ifBlank { displayPath.substringAfterLast('/') }
-                .ifBlank { "동영상" }
-            if (uriString.isNotBlank() || displayPath.isNotBlank()) {
-                enqueueInApp(applicationContext, uriString, displayPath, fileName)
-            }
-        }
-
+    private fun stopForegroundCompat() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         } else {
             @Suppress("DEPRECATION")
             runCatching { stopForeground(true) }
         }
-        stopSelf()
-        return START_NOT_STICKY
     }
 
     companion object {
         private const val TAG = "PreTranslateService"
-        private const val CHANNEL_ID = "ai_pre_translate"
+        private const val CHANNEL_ID = "ai_pre_translate_silent"
         private const val NOTIFICATION_ID = 4201
 
         const val ACTION_PRE_TRANSLATE = "com.aiutil.videoplayer.action.PRE_TRANSLATE"
         const val ACTION_CANCEL = "com.aiutil.videoplayer.action.CANCEL_PRE_TRANSLATE"
+        const val ACTION_KEEP_ALIVE = "com.aiutil.videoplayer.action.KEEP_ALIVE_PRE_TRANSLATE"
+        const val ACTION_STOP_KEEP_ALIVE = "com.aiutil.videoplayer.action.STOP_KEEP_ALIVE_PRE_TRANSLATE"
         const val EXTRA_VIDEO_URI = "video_uri"
         const val EXTRA_DISPLAY_PATH = "display_path"
         const val EXTRA_FILE_NAME = "file_name"
@@ -139,6 +175,7 @@ class PreTranslateService : Service() {
         private var workerJob: Job? = null
         private val engine by lazy { TranslationEngine() }
         private var sttEngine: OnDeviceSttEngine? = null
+        private var wakeLock: PowerManager.WakeLock? = null
 
         fun enqueueInApp(
             context: Context,
@@ -169,6 +206,14 @@ class PreTranslateService : Service() {
                 queue.trySend(Request(uriString, displayPath, cleanName))
                 ensureWorkerStartedLocked(appCtx)
             }
+
+            // 화면 잠금 시 OS가 프로세스를 동결하지 않도록 최소 무음 포그라운드 서비스로 생존 유지
+            runCatching {
+                ContextCompat.startForegroundService(
+                    appCtx,
+                    Intent(appCtx, PreTranslateService::class.java).setAction(ACTION_KEEP_ALIVE),
+                )
+            }
         }
 
         fun cancelInApp() {
@@ -179,6 +224,7 @@ class PreTranslateService : Service() {
                 queue.close()
                 queue = Channel(Channel.UNLIMITED)
                 pendingCount.set(0)
+                releaseWakeLockLocked()
             }
             if (_uiState.value is PreTranslateUiState.Running) {
                 _uiState.value = PreTranslateUiState.Finished(
@@ -196,28 +242,56 @@ class PreTranslateService : Service() {
             }
         }
 
+        private fun acquireWakeLockLocked(appCtx: Context) {
+            if (wakeLock?.isHeld == true) return
+            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VideoPlayer:AiSubtitle").apply {
+                setReferenceCounted(false)
+                runCatching { acquire(2 * 60 * 60 * 1000L) }
+            }
+        }
+
+        private fun releaseWakeLockLocked() {
+            runCatching {
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+            }
+            wakeLock = null
+        }
+
         private fun ensureWorkerStartedLocked(appCtx: Context) {
             if (workerJob?.isActive == true) return
+            acquireWakeLockLocked(appCtx)
             val activeQueue = queue
             workerJob = scope.launch {
-                for (req in activeQueue) {
-                    try {
-                        processRequest(appCtx, req)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "사전 번역 실패: ${req.fileName}", t)
-                        _uiState.value = PreTranslateUiState.Finished(
-                            fileName = req.fileName,
-                            message = t.message ?: "오류가 발생했습니다",
-                            isError = true,
-                            isSkipped = false,
-                        )
-                    } finally {
-                        if (pendingCount.decrementAndGet() <= 0) {
-                            pendingCount.set(0)
-                            break
+                try {
+                    for (req in activeQueue) {
+                        try {
+                            processRequest(appCtx, req)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "사전 번역 실패: ${req.fileName}", t)
+                            _uiState.value = PreTranslateUiState.Finished(
+                                fileName = req.fileName,
+                                message = t.message ?: "오류가 발생했습니다",
+                                isError = true,
+                                isSkipped = false,
+                            )
+                        } finally {
+                            if (pendingCount.decrementAndGet() <= 0) {
+                                pendingCount.set(0)
+                                break
+                            }
                         }
+                    }
+                } finally {
+                    synchronized(queueLock) {
+                        releaseWakeLockLocked()
+                    }
+                    runCatching {
+                        appCtx.startService(
+                            Intent(appCtx, PreTranslateService::class.java).setAction(ACTION_STOP_KEEP_ALIVE)
+                        )
                     }
                 }
             }
@@ -248,7 +322,10 @@ class PreTranslateService : Service() {
             val apiKey = settings.geminiApiKey.trim()
 
             val resolvedPath = resolveFilePath(req.displayPath)
-            val existingSubs = if (resolvedPath.isNotBlank()) VideoScanner.findCompanionSubtitles(resolvedPath) else emptyList()
+            val fallbackDir = appCtx.getExternalFilesDir("subtitles")
+            val existingSubs = if (resolvedPath.isNotBlank()) {
+                VideoScanner.findCompanionSubtitles(resolvedPath, fallbackDir)
+            } else emptyList()
             if (existingSubs.any { LanguageFilter.isPreTranslatedKoreanSubtitleFile(it.name) }) {
                 _uiState.value = PreTranslateUiState.Finished(
                     fileName = req.fileName,
@@ -279,25 +356,33 @@ class PreTranslateService : Service() {
                         return
                     }
                     publishRunning(req, "자막 파일 번역 중 (${parsed.size}줄)…", 0.5f, 0, indeterminate = false)
-                    val translated = engine.translateBatch(
-                        texts = parsed.map { it.originalText },
-                        targetLangCode = targetLang,
-                        mode = if (apiKey.isNotBlank()) settings.translationEngine else TranslationEngineMode.ML_KIT,
-                        geminiApiKey = apiKey,
-                    )
+                    val translated = runCatching {
+                        engine.translateBatchWithHints(
+                            items = parsed.map { it.originalText to lang },
+                            targetLangCode = targetLang,
+                            mode = if (apiKey.isNotBlank()) settings.translationEngine else TranslationEngineMode.ML_KIT,
+                            geminiApiKey = apiKey,
+                        )
+                    }.getOrElse { e ->
+                        throw IllegalStateException("[번역] ${e.message ?: "자막 번역 실패"}", e)
+                    }
                     val merged = parsed.mapIndexed { idx, cue ->
                         cue.copy(translatedText = translated.getOrNull(idx)?.ifBlank { cue.originalText } ?: cue.originalText)
                     }
                     val srtText = SubtitleParser.toSrt(merged, useTranslated = true)
-                    val saved = saveOrUpdateSubtitleSrt(
-                        appCtx = appCtx,
-                        resolvedVideoPath = resolvedPath,
-                        displayPath = req.displayPath,
-                        fileName = req.fileName,
-                        targetLang = targetLang,
-                        srtContent = srtText,
-                        existingMediaStoreUri = null,
-                    )
+                    val saved = runCatching {
+                        saveOrUpdateSubtitleSrt(
+                            appCtx = appCtx,
+                            resolvedVideoPath = resolvedPath,
+                            displayPath = req.displayPath,
+                            fileName = req.fileName,
+                            targetLang = targetLang,
+                            srtContent = srtText,
+                            existingMediaStoreUri = null,
+                        )
+                    }.getOrElse { e ->
+                        throw IllegalStateException("[자막 저장] ${e.message ?: "파일 저장 실패"}", e)
+                    }
                     _uiState.value = PreTranslateUiState.Finished(
                         fileName = req.fileName,
                         message = "${saved.first} 저장 완료 (${merged.size}줄)",
@@ -325,6 +410,8 @@ class PreTranslateService : Service() {
             }
             try {
                 OnDeviceModelManager.ensureModelsReady(appCtx)
+            } catch (t: Throwable) {
+                throw IllegalStateException("[모델 준비] ${t.message ?: "모델 다운로드 실패"}", t)
             } finally {
                 modelWatchJob.cancel()
             }
@@ -343,56 +430,69 @@ class PreTranslateService : Service() {
 
             publishRunning(req, "음성 구간 분석 및 자막 생성 중 (0%)", 0.01f, 0, indeterminate = false)
 
-            val summary = stt.transcribeFullVideoStream(
-                uriString = req.uriString,
-                filePath = resolvedPath,
-                onProgress = { frac ->
-                    val pct = (frac * 100).toInt().coerceIn(0, 99)
-                    publishRunning(
-                        req = req,
-                        stage = "음성 인식·번역 중 ($pct% · ${collectedCues.size}줄)",
-                        progress = frac.coerceIn(0.01f, 0.99f),
-                        cueCount = collectedCues.size,
-                        indeterminate = false,
-                    )
-                },
-                onBatchReady = { batch ->
-                    val translated = engine.translateBatch(
-                        texts = batch.map { it.text },
-                        targetLangCode = targetLang,
-                        mode = translateMode,
-                        geminiApiKey = apiKey,
-                    )
-                    batch.forEachIndexed { idx, seg ->
-                        val tr = translated.getOrNull(idx)?.ifBlank { seg.text } ?: seg.text
-                        collectedCues.add(
-                            SubtitleCue(
-                                index = collectedCues.size + 1,
-                                startMs = seg.startMs,
-                                endMs = seg.endMs,
-                                originalText = seg.text,
-                                translatedText = tr,
+            val summary = try {
+                stt.transcribeFullVideoStream(
+                    uriString = req.uriString,
+                    filePath = resolvedPath,
+                    onProgress = { frac ->
+                        val pct = (frac * 100).toInt().coerceIn(0, 99)
+                        publishRunning(
+                            req = req,
+                            stage = "음성 인식·번역 중 ($pct% · ${collectedCues.size}줄)",
+                            progress = frac.coerceIn(0.01f, 0.99f),
+                            cueCount = collectedCues.size,
+                            indeterminate = false,
+                        )
+                    },
+                    onBatchReady = { batch ->
+                        val translated = runCatching {
+                            engine.translateBatchWithHints(
+                                items = batch.map { it.text to it.langCode },
+                                targetLangCode = targetLang,
+                                mode = translateMode,
+                                geminiApiKey = apiKey,
                             )
-                        )
-                    }
-                    val now = System.currentTimeMillis()
-                    if (collectedCues.size - lastSavedCount >= 10 || now - lastSaveTimeMs >= 20_000L) {
-                        lastSavedCount = collectedCues.size
-                        lastSaveTimeMs = now
-                        val srt = SubtitleParser.toSrt(collectedCues, useTranslated = true)
-                        val saved = saveOrUpdateSubtitleSrt(
-                            appCtx = appCtx,
-                            resolvedVideoPath = resolvedPath,
-                            displayPath = req.displayPath,
-                            fileName = req.fileName,
-                            targetLang = targetLang,
-                            srtContent = srt,
-                            existingMediaStoreUri = existingMediaStoreUri,
-                        )
-                        existingMediaStoreUri = saved.second
-                    }
-                },
-            )
+                        }.getOrElse { e ->
+                            throw IllegalStateException("[번역] ${e.message ?: "번역 실패"}", e)
+                        }
+                        batch.forEachIndexed { idx, seg ->
+                            val tr = translated.getOrNull(idx)?.ifBlank { seg.text } ?: seg.text
+                            collectedCues.add(
+                                SubtitleCue(
+                                    index = collectedCues.size + 1,
+                                    startMs = seg.startMs,
+                                    endMs = seg.endMs,
+                                    originalText = seg.text,
+                                    translatedText = tr,
+                                )
+                            )
+                        }
+                        val now = System.currentTimeMillis()
+                        if (collectedCues.size - lastSavedCount >= 10 || now - lastSaveTimeMs >= 20_000L) {
+                            lastSavedCount = collectedCues.size
+                            lastSaveTimeMs = now
+                            val srt = SubtitleParser.toSrt(collectedCues, useTranslated = true)
+                            runCatching {
+                                val saved = saveOrUpdateSubtitleSrt(
+                                    appCtx = appCtx,
+                                    resolvedVideoPath = resolvedPath,
+                                    displayPath = req.displayPath,
+                                    fileName = req.fileName,
+                                    targetLang = targetLang,
+                                    srtContent = srt,
+                                    existingMediaStoreUri = existingMediaStoreUri,
+                                )
+                                existingMediaStoreUri = saved.second
+                            }
+                        }
+                    },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (t is IllegalStateException && t.message?.startsWith("[") == true) throw t
+                throw IllegalStateException("[음성 인식/디코딩] ${t.message ?: "오디오 처리 실패"}", t)
+            }
 
             if (summary.skippedReason != null) {
                 _uiState.value = PreTranslateUiState.Finished(
@@ -418,15 +518,19 @@ class PreTranslateService : Service() {
                 .sortedBy { it.startMs }
                 .mapIndexed { idx, cue -> cue.copy(index = idx + 1) }
             val srtText = SubtitleParser.toSrt(sorted, useTranslated = true)
-            val saved = saveOrUpdateSubtitleSrt(
-                appCtx = appCtx,
-                resolvedVideoPath = resolvedPath,
-                displayPath = req.displayPath,
-                fileName = req.fileName,
-                targetLang = targetLang,
-                srtContent = srtText,
-                existingMediaStoreUri = existingMediaStoreUri,
-            )
+            val saved = runCatching {
+                saveOrUpdateSubtitleSrt(
+                    appCtx = appCtx,
+                    resolvedVideoPath = resolvedPath,
+                    displayPath = req.displayPath,
+                    fileName = req.fileName,
+                    targetLang = targetLang,
+                    srtContent = srtText,
+                    existingMediaStoreUri = existingMediaStoreUri,
+                )
+            }.getOrElse { e ->
+                throw IllegalStateException("[자막 저장] ${e.message ?: "파일 저장 실패"}", e)
+            }
 
             _uiState.value = PreTranslateUiState.Finished(
                 fileName = req.fileName,
@@ -440,6 +544,30 @@ class PreTranslateService : Service() {
             if (displayPath.isBlank()) return ""
             if (displayPath.startsWith("/")) return displayPath
             return File(Environment.getExternalStorageDirectory(), displayPath).absolutePath
+        }
+
+        internal fun toRelativeMediaStoreDir(
+            displayPath: String,
+            externalRootPath: String = Environment.getExternalStorageDirectory().absolutePath,
+        ): String {
+            val fallback = "${Environment.DIRECTORY_MOVIES}/꺼벙이 다운로더"
+            if (displayPath.isBlank()) return fallback
+            val normPath = displayPath.replace('\\', '/')
+            val normRoot = externalRootPath.replace('\\', '/').trimEnd('/')
+            var rel = when {
+                normRoot.isNotEmpty() && normPath.startsWith("$normRoot/") ->
+                    normPath.removePrefix("$normRoot/")
+                normPath.startsWith("/storage/emulated/0/") ->
+                    normPath.removePrefix("/storage/emulated/0/")
+                normPath.startsWith("/sdcard/") ->
+                    normPath.removePrefix("/sdcard/")
+                normPath.startsWith("/") ->
+                    return fallback
+                else -> normPath
+            }
+            rel = rel.substringBeforeLast('/', "").trim('/')
+            if (rel.isEmpty()) return fallback
+            return rel
         }
 
         private fun saveOrUpdateSubtitleSrt(
@@ -481,21 +609,37 @@ class PreTranslateService : Service() {
                     if (updated) return srtFileName to existingMediaStoreUri
                 }
 
-                val relDir = displayPath.substringBeforeLast('/', "${Environment.DIRECTORY_MOVIES}/꺼벙이 다운로더")
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, srtFileName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "application/x-subrip")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
-                }
+                val relDir = toRelativeMediaStoreDir(displayPath)
                 val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                val uri = resolver.insert(collection, values)
-                if (uri != null) {
-                    resolver.openOutputStream(uri)?.use { out ->
-                        out.write(bytes)
-                        out.flush()
+                for (mime in listOf("application/x-subrip", "text/plain")) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, srtFileName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
                     }
-                    return srtFileName to uri
+                    val uri = runCatching { resolver.insert(collection, values) }.getOrNull()
+                    if (uri != null) {
+                        val wrote = runCatching {
+                            resolver.openOutputStream(uri)?.use { out ->
+                                out.write(bytes)
+                                out.flush()
+                            } != null
+                        }.getOrDefault(false)
+                        if (wrote) return srtFileName to uri
+                        runCatching { resolver.delete(uri, null, null) }
+                    }
                 }
+            }
+
+            // 3순위: 앱 전용 외부 저장소 폴백 (번역 결과 유실 방지)
+            val fallbackDir = appCtx.getExternalFilesDir("subtitles")
+            if (fallbackDir != null && (fallbackDir.exists() || fallbackDir.mkdirs())) {
+                val fallbackFile = File(fallbackDir, srtFileName)
+                val wrote = runCatching {
+                    fallbackFile.writeText(srtContent, Charsets.UTF_8)
+                    true
+                }.getOrDefault(false)
+                if (wrote) return srtFileName to existingMediaStoreUri
             }
 
             error("자막 파일($srtFileName)을 저장할 권한이 없습니다.")

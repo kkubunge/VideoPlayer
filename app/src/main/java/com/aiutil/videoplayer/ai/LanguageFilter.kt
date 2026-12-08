@@ -72,7 +72,7 @@ object LanguageFilter {
         return ""
     }
 
-    fun shouldSkipVideoEarly(detectedLangs: List<String>, minSamples: Int = 4): Boolean {
+    fun shouldSkipVideoEarly(detectedLangs: List<String>, minSamples: Int = 8): Boolean {
         val valid = detectedLangs.map(::normalizeLangCode).filter { it.isNotEmpty() }
         if (valid.size < minSamples) return false
         return valid.none { it in ALLOWED_SOURCE_LANGS }

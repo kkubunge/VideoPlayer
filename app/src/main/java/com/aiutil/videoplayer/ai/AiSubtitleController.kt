@@ -87,7 +87,8 @@ class AiSubtitleController(
         lastLiveTranslatedSource = ""
 
         scope.launch(Dispatchers.IO) {
-            val companion = VideoScanner.findCompanionSubtitles(video.path).firstOrNull()
+            val fallbackSubDir = context.getExternalFilesDir("subtitles")
+            val companion = VideoScanner.findCompanionSubtitles(video.path, fallbackSubDir).firstOrNull()
             if (companion != null) {
                 loadSubtitleFile(companion, settings)
                 startWatchingCompanionFile(video, companion, settings)
@@ -143,10 +144,11 @@ class AiSubtitleController(
         if (video.path.isBlank()) return
         companionWatchJob?.cancel()
         companionWatchJob = scope.launch(Dispatchers.IO) {
+            val fallbackSubDir = context.getExternalFilesDir("subtitles")
             repeat(60) {
                 delay(COMPANION_POLL_MS)
                 if (!isActive || currentVideo?.id != video.id) return@launch
-                val found = VideoScanner.findCompanionSubtitles(video.path).firstOrNull()
+                val found = VideoScanner.findCompanionSubtitles(video.path, fallbackSubDir).firstOrNull()
                 if (found != null && found.length() > 16L) {
                     transcribeJob?.cancel()
                     loadSubtitleFile(found, settings)
@@ -359,8 +361,8 @@ class AiSubtitleController(
                         } else {
                             TranslationEngineMode.ML_KIT
                         }
-                        val translated = engine.translateBatch(
-                            texts = speechSegs.map { it.text },
+                        val translated = engine.translateBatchWithHints(
+                            items = speechSegs.map { it.text to it.langCode },
                             targetLangCode = settings.targetLangCode,
                             mode = trMode,
                             geminiApiKey = settings.geminiApiKey,

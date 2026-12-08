@@ -56,6 +56,7 @@ class TranslationEngine {
     private val cache = ConcurrentHashMap<String, String>()
     private val translatorLock = Mutex()
     private val translators = HashMap<String, Translator>()
+    private val translatorCallLocks = ConcurrentHashMap<String, Mutex>()
     private val languageIdentifier by lazy { LanguageIdentification.getClient() }
     private val parallelLimiter = Semaphore(4)
     internal val endpointCache = GeminiEndpointCache()
@@ -72,13 +73,19 @@ class TranslationEngine {
         targetLangCode: String,
         mode: TranslationEngineMode,
         geminiApiKey: String,
+        sourceLangHint: String = "",
     ): String {
         val clean = text.trim()
         if (clean.isEmpty()) return ""
         val cacheKey = "${mode.name}:$targetLangCode:$clean"
         cache[cacheKey]?.let { return it }
 
-        val detectedLang = detectLanguage(clean)
+        val normalizedHint = LanguageFilter.normalizeLangCode(sourceLangHint)
+        val detectedLang = if (LanguageFilter.isAllowedSourceLanguage(normalizedHint)) {
+            normalizedHint
+        } else {
+            detectLanguage(clean)
+        }
         if (!LanguageFilter.isAllowedSourceLanguage(detectedLang) || detectedLang == targetLangCode.lowercase()) {
             cache[cacheKey] = clean
             return clean
@@ -122,8 +129,21 @@ class TranslationEngine {
         targetLangCode: String,
         mode: TranslationEngineMode,
         geminiApiKey: String,
+    ): List<String> = translateBatchWithHints(
+        items = texts.map { it to "" },
+        targetLangCode = targetLangCode,
+        mode = mode,
+        geminiApiKey = geminiApiKey,
+    )
+
+    suspend fun translateBatchWithHints(
+        items: List<Pair<String, String>>,
+        targetLangCode: String,
+        mode: TranslationEngineMode,
+        geminiApiKey: String,
     ): List<String> {
-        if (texts.isEmpty()) return emptyList()
+        if (items.isEmpty()) return emptyList()
+        val texts = items.map { it.first }
 
         // Gemini API가 활성화되어 있고 429 쿨다운 중이 아니면 한 번의 요청으로 문맥을 살려 일괄 번역
         if ((mode == TranslationEngineMode.GEMINI || mode == TranslationEngineMode.AUTO) &&
@@ -169,10 +189,10 @@ class TranslationEngine {
 
         // 온디바이스 ML Kit / 웹 폴백 시 최대 4개 코루틴으로 병렬 배치 처리
         return coroutineScope {
-            texts.map { line ->
+            items.map { (line, hint) ->
                 async(Dispatchers.IO) {
                     parallelLimiter.withPermit {
-                        translateText(line, targetLangCode, mode, geminiApiKey)
+                        translateText(line, targetLangCode, mode, geminiApiKey, sourceLangHint = hint)
                     }
                 }
             }.awaitAll()
@@ -262,12 +282,19 @@ class TranslationEngine {
         val dst = TranslateLanguage.fromLanguageTag(targetLangCode) ?: return null
         if (src == dst) return text
 
-        return runCatching {
-            val translator = getOrCreateTranslator(src, dst)
-            val conditions = DownloadConditions.Builder().build()
-            translator.downloadModelIfNeeded(conditions).await()
-            translator.translate(text).await()
-        }.getOrNull()
+        val callMutex = translatorCallLocks.getOrPut("$src->$dst") { Mutex() }
+        return callMutex.withLock {
+            runCatching {
+                val translator = getOrCreateTranslator(src, dst)
+                val conditions = DownloadConditions.Builder().build()
+                var downloaded = runCatching { translator.downloadModelIfNeeded(conditions).await() }.isSuccess
+                if (!downloaded) {
+                    downloaded = runCatching { translator.downloadModelIfNeeded(conditions).await() }.isSuccess
+                }
+                if (!downloaded) return@runCatching null
+                translator.translate(text).await()
+            }.getOrNull()
+        }
     }
 
     private suspend fun getOrCreateTranslator(src: String, dst: String): Translator {

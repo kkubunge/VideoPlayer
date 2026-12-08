@@ -272,15 +272,21 @@ object VideoScanner {
         return bases
     }
 
-    /** 동영상 파일과 같은 폴더에 있는 동반 자막 파일(.srt/.vtt/.ass) 목록을 우선순위대로 반환한다. */
-    fun findCompanionSubtitles(videoPath: String): List<File> {
+    /** 동영상 파일과 같은 폴더(및 폴백 자막 폴더)에 있는 동반 자막 파일(.srt/.vtt/.ass) 목록을 우선순위대로 반환한다. */
+    fun findCompanionSubtitles(videoPath: String, fallbackSubDir: File? = null): List<File> {
         if (videoPath.isBlank()) return emptyList()
         val videoFile = File(videoPath)
-        val dir = videoFile.parentFile ?: return emptyList()
-        if (!dir.isDirectory) return emptyList()
         val base = videoFile.nameWithoutExtension
-        val files = dir.listFiles().orEmpty().filter { isSubtitleFile(it) }
-        val exactOrLang = files.filter { sub ->
+        val candidateFiles = ArrayList<File>()
+        val dir = videoFile.parentFile
+        if (dir != null && dir.isDirectory) {
+            candidateFiles.addAll(dir.listFiles().orEmpty().filter { isSubtitleFile(it) })
+        }
+        if (fallbackSubDir != null && fallbackSubDir.isDirectory) {
+            candidateFiles.addAll(fallbackSubDir.listFiles().orEmpty().filter { isSubtitleFile(it) })
+        }
+        if (candidateFiles.isEmpty()) return emptyList()
+        val exactOrLang = candidateFiles.filter { sub ->
             val subName = sub.nameWithoutExtension
             subName.equals(base, ignoreCase = true) ||
                 subName.startsWith("$base.", ignoreCase = true)
