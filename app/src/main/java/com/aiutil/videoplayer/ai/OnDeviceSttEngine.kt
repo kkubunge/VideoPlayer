@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 /**
  * Silero VAD + SenseVoice int8 기반 온디바이스 음성 인식 엔진.
@@ -35,13 +36,23 @@ class OnDeviceSttEngine(private val context: Context) {
     private val initMutex = Mutex()
     private var recognizer: OfflineRecognizer? = null
     private var vadPathCache: String? = null
+    private var activeSourceLang: String = ""
 
-    private suspend fun ensureRecognizer(): Pair<OfflineRecognizer, String> = initMutex.withLock {
+    private fun normalizeModelLang(sourceLang: String): String {
+        val norm = LanguageFilter.normalizeLangCode(sourceLang)
+        return if (norm in LanguageFilter.ALLOWED_SOURCE_LANGS) norm else "auto"
+    }
+
+    private suspend fun ensureRecognizer(sourceLang: String = "auto"): Pair<OfflineRecognizer, String> = initMutex.withLock {
         val paths = OnDeviceModelManager.ensureModelsReady(context)
+        val modelLang = normalizeModelLang(sourceLang)
         val existing = recognizer
-        if (existing != null && vadPathCache == paths.vadPath) {
+        if (existing != null && vadPathCache == paths.vadPath && activeSourceLang == modelLang) {
             return@withLock existing to paths.vadPath
         }
+        runCatching { existing?.release() }
+        recognizer = null
+
         val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
         val config = OfflineRecognizerConfig(
             featConfig = FeatureConfig(
@@ -51,7 +62,7 @@ class OnDeviceSttEngine(private val context: Context) {
             modelConfig = OfflineModelConfig(
                 senseVoice = OfflineSenseVoiceModelConfig(
                     model = paths.senseVoiceModelPath,
-                    language = "auto",
+                    language = modelLang,
                     useInverseTextNormalization = true,
                 ),
                 tokens = paths.tokensPath,
@@ -64,6 +75,7 @@ class OnDeviceSttEngine(private val context: Context) {
         val created = OfflineRecognizer(assetManager = null, config = config)
         recognizer = created
         vadPathCache = paths.vadPath
+        activeSourceLang = modelLang
         created to paths.vadPath
     }
 
@@ -71,9 +83,12 @@ class OnDeviceSttEngine(private val context: Context) {
     suspend fun transcribeChunk(
         floatSamples: FloatArray,
         chunkStartMs: Long,
+        sourceLang: String = "auto",
     ): List<SpeechSegmentResult> = withContext(Dispatchers.IO) {
         if (floatSamples.size < 1600) return@withContext emptyList()
-        val (rec, vadPath) = ensureRecognizer()
+        val fixedLang = LanguageFilter.normalizeLangCode(sourceLang)
+            .takeIf { it in LanguageFilter.ALLOWED_SOURCE_LANGS }
+        val (rec, vadPath) = ensureRecognizer(sourceLang)
         val vad = createVad(vadPath)
         val results = ArrayList<SpeechSegmentResult>()
         try {
@@ -83,8 +98,9 @@ class OnDeviceSttEngine(private val context: Context) {
                 val seg = vad.front()
                 vad.pop()
                 if (seg.samples.size < 1600) continue
-                val decoded = decodeSingleSegment(rec, seg.samples) ?: continue
-                if (!LanguageFilter.isAllowedSourceLanguage(decoded.second)) continue
+                val decoded = decodeSingleSegment(rec, seg.samples, fixedLang) ?: continue
+                val lang = fixedLang ?: decoded.second
+                if (!LanguageFilter.isAllowedSourceLanguage(lang)) continue
                 val startOffsetMs = (seg.start * 1000L) / AudioChunkExtractor.TARGET_SAMPLE_RATE
                 val durMs = (seg.samples.size * 1000L) / AudioChunkExtractor.TARGET_SAMPLE_RATE
                 results.add(
@@ -92,7 +108,7 @@ class OnDeviceSttEngine(private val context: Context) {
                         startMs = chunkStartMs + startOffsetMs,
                         endMs = chunkStartMs + startOffsetMs + durMs.coerceAtLeast(450L),
                         text = decoded.first,
-                        langCode = decoded.second,
+                        langCode = lang,
                     )
                 )
             }
@@ -106,16 +122,21 @@ class OnDeviceSttEngine(private val context: Context) {
     suspend fun transcribeFullVideoStream(
         uriString: String,
         filePath: String,
+        sourceLang: String = "auto",
         onProgress: (Float) -> Unit = {},
         onBatchReady: suspend (List<SpeechSegmentResult>) -> Unit,
     ): StreamSummary = withContext(Dispatchers.IO) {
-        val (rec, vadPath) = ensureRecognizer()
+        val fixedLang = LanguageFilter.normalizeLangCode(sourceLang)
+            .takeIf { it in LanguageFilter.ALLOWED_SOURCE_LANGS }
+        val (rec, vadPath) = ensureRecognizer(sourceLang)
         val vad = createVad(vadPath)
 
         val pendingBatch = ArrayList<SpeechSegmentResult>()
         val allSegments = ArrayList<SpeechSegmentResult>()
         val langSamples = ArrayList<String>()
-        var languageConfirmed = false
+        val langCounts = HashMap<String, Int>()
+        var dominantLang = fixedLang ?: ""
+        var languageConfirmed = fixedLang != null
         var skippedEarly = false
 
         fun drainVad() {
@@ -123,21 +144,39 @@ class OnDeviceSttEngine(private val context: Context) {
                 val seg = vad.front()
                 vad.pop()
                 if (seg.samples.size < 1600) continue
-                val decoded = decodeSingleSegment(rec, seg.samples) ?: continue
-                val (cleanText, lang) = decoded
+                val decoded = decodeSingleSegment(rec, seg.samples, fixedLang) ?: continue
+                val (cleanText, rawDetectedLang) = decoded
                 val substantiveLen = cleanText.count { !it.isWhitespace() }
-                if (lang.isNotEmpty() && substantiveLen >= 4) langSamples.add(lang)
+
+                val effectiveLang = fixedLang ?: rawDetectedLang
+                if (fixedLang == null && effectiveLang.isNotEmpty() && substantiveLen >= 4) {
+                    langSamples.add(effectiveLang)
+                    if (LanguageFilter.isAllowedSourceLanguage(effectiveLang)) {
+                        val nextCount = (langCounts[effectiveLang] ?: 0) + 1
+                        langCounts[effectiveLang] = nextCount
+                        if (dominantLang.isEmpty() || nextCount >= (langCounts[dominantLang] ?: 0)) {
+                            dominantLang = effectiveLang
+                        }
+                    }
+                }
 
                 if (!languageConfirmed) {
                     if (LanguageFilter.shouldSkipVideoEarly(langSamples, minSamples = 8)) {
                         skippedEarly = true
                         return
                     }
-                    if (LanguageFilter.isAllowedSourceLanguage(lang) && substantiveLen >= 4) {
+                    if (LanguageFilter.isAllowedSourceLanguage(effectiveLang) && substantiveLen >= 4) {
                         languageConfirmed = true
                     }
                 }
-                if (!LanguageFilter.isAllowedSourceLanguage(lang)) continue
+
+                val finalLang = when {
+                    fixedLang != null -> fixedLang
+                    LanguageFilter.isAllowedSourceLanguage(effectiveLang) -> effectiveLang
+                    languageConfirmed && LanguageFilter.inferLangFromUnicode(cleanText) != "ko" ->
+                        dominantLang.ifEmpty { continue }
+                    else -> continue
+                }
 
                 val startMs = (seg.start * 1000L) / AudioChunkExtractor.TARGET_SAMPLE_RATE
                 val durMs = (seg.samples.size * 1000L) / AudioChunkExtractor.TARGET_SAMPLE_RATE
@@ -145,7 +184,7 @@ class OnDeviceSttEngine(private val context: Context) {
                     startMs = startMs,
                     endMs = startMs + durMs.coerceAtLeast(450L),
                     text = cleanText,
-                    langCode = lang,
+                    langCode = finalLang,
                 )
                 pendingBatch.add(item)
                 allSegments.add(item)
@@ -206,11 +245,11 @@ class OnDeviceSttEngine(private val context: Context) {
         val vadConfig = VadModelConfig(
             sileroVadModelConfig = SileroVadModelConfig(
                 model = vadPath,
-                threshold = 0.5f,
-                minSilenceDuration = 0.35f,
-                minSpeechDuration = 0.25f,
+                threshold = 0.25f,
+                minSilenceDuration = 0.55f,
+                minSpeechDuration = 0.15f,
                 windowSize = VAD_WINDOW_SAMPLES,
-                maxSpeechDuration = 12.0f,
+                maxSpeechDuration = 15.0f,
             ),
             sampleRate = AudioChunkExtractor.TARGET_SAMPLE_RATE,
             numThreads = 1,
@@ -230,10 +269,34 @@ class OnDeviceSttEngine(private val context: Context) {
         }
     }
 
-    private fun decodeSingleSegment(rec: OfflineRecognizer, samples: FloatArray): Pair<String, String>? {
+    /** 작은 대사 볼륨을 정규화하고 앞뒤 160ms 무음 패딩을 붙여 첫/끝 글자 잘림을 방지한다. */
+    private fun preprocessForSenseVoice(samples: FloatArray): FloatArray {
+        var peak = 0f
+        for (s in samples) {
+            val a = abs(s)
+            if (a > peak) peak = a
+        }
+        val gain = if (peak in 0.01f..0.35f) (0.70f / peak).coerceAtMost(4.0f) else 1.0f
+        val padded = FloatArray(PRE_POST_PAD_SAMPLES * 2 + samples.size)
+        if (gain == 1.0f) {
+            System.arraycopy(samples, 0, padded, PRE_POST_PAD_SAMPLES, samples.size)
+        } else {
+            for (i in samples.indices) {
+                padded[PRE_POST_PAD_SAMPLES + i] = (samples[i] * gain).coerceIn(-0.95f, 0.95f)
+            }
+        }
+        return padded
+    }
+
+    private fun decodeSingleSegment(
+        rec: OfflineRecognizer,
+        samples: FloatArray,
+        fixedLang: String?,
+    ): Pair<String, String>? {
+        val prepared = preprocessForSenseVoice(samples)
         val stream = rec.createStream()
         val result = try {
-            stream.acceptWaveform(samples, AudioChunkExtractor.TARGET_SAMPLE_RATE)
+            stream.acceptWaveform(prepared, AudioChunkExtractor.TARGET_SAMPLE_RATE)
             rec.decode(stream)
             rec.getResult(stream)
         } finally {
@@ -241,18 +304,20 @@ class OnDeviceSttEngine(private val context: Context) {
         }
         val cleanText = LanguageFilter.stripSenseVoiceTags(result.text)
         if (cleanText.isBlank()) return null
-        val lang = LanguageFilter.parseSenseVoiceLang(result.lang, result.text)
+        val lang = fixedLang ?: LanguageFilter.parseSenseVoiceLang(result.lang, result.text)
         return cleanText to lang
     }
 
     fun release() {
         runCatching { recognizer?.release() }
         recognizer = null
+        activeSourceLang = ""
     }
 
     private class EarlySkipException : Exception()
 
     companion object {
         private const val VAD_WINDOW_SAMPLES = 512
+        private const val PRE_POST_PAD_SAMPLES = 2560 // 160ms @ 16kHz
     }
 }

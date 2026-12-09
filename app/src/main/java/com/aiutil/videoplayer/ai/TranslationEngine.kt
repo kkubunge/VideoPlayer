@@ -97,16 +97,18 @@ class TranslationEngine {
                     translateWithGemini(listOf(clean), targetLangCode, geminiApiKey).firstOrNull()
                 } else {
                     null
-                } ?: translateWithWeb(clean, targetLangCode)
+                } ?: translateWithWeb(clean, targetLangCode, detectedLang)
+                    ?: translateWithMlKit(clean, detectedLang, targetLangCode)
             }
 
             TranslationEngineMode.ML_KIT -> {
                 translateWithMlKit(clean, detectedLang, targetLangCode)
-                    ?: translateWithWeb(clean, targetLangCode)
+                    ?: translateWithWeb(clean, targetLangCode, detectedLang)
             }
 
             TranslationEngineMode.WEB -> {
-                translateWithWeb(clean, targetLangCode)
+                translateWithWeb(clean, targetLangCode, detectedLang)
+                    ?: translateWithMlKit(clean, detectedLang, targetLangCode)
             }
 
             TranslationEngineMode.AUTO -> {
@@ -114,7 +116,7 @@ class TranslationEngine {
                     translateWithGemini(listOf(clean), targetLangCode, geminiApiKey).firstOrNull()
                 } else {
                     null
-                } ?: translateWithWeb(clean, targetLangCode)
+                } ?: translateWithWeb(clean, targetLangCode, detectedLang)
                     ?: translateWithMlKit(clean, detectedLang, targetLangCode)
             }
         }
@@ -187,7 +189,78 @@ class TranslationEngine {
             }
         }
 
-        // 온디바이스 ML Kit / 웹 폴백 시 최대 4개 코루틴으로 병렬 배치 처리
+        // 2순위 (WEB 또는 AUTO 기본): 무료 구글 웹 배치 번역 우선 시도 (직역 감소) -> 실패 시 ML Kit 오프라인 폴백
+        if (mode == TranslationEngineMode.WEB || mode == TranslationEngineMode.AUTO || mode == TranslationEngineMode.GEMINI) {
+            val results = MutableList(items.size) { "" }
+            val pending = ArrayList<Int>()
+            val resolvedHints = ArrayList<String>(items.size)
+
+            items.forEachIndexed { index, (raw, hint) ->
+                val clean = raw.trim()
+                val normHint = LanguageFilter.normalizeLangCode(hint)
+                resolvedHints.add(normHint)
+                val key = "${mode.name}:$targetLangCode:$clean"
+                val hit = cache[key]
+                if (clean.isEmpty()) {
+                    results[index] = ""
+                } else if (hit != null) {
+                    results[index] = hit
+                } else {
+                    val uni = LanguageFilter.inferLangFromUnicode(clean)
+                    val eff = if (LanguageFilter.isAllowedSourceLanguage(normHint)) normHint else uni
+                    if (eff.isNotEmpty() && !LanguageFilter.isAllowedSourceLanguage(eff)) {
+                        results[index] = clean
+                        cache[key] = clean
+                    } else {
+                        pending.add(index)
+                    }
+                }
+            }
+
+            if (pending.isEmpty()) return results
+
+            val remaining = ArrayList<Int>()
+            for (chunk in pending.chunked(12)) {
+                val chunkTexts = chunk.map { items[it].first.trim() }
+                val chunkLang = chunk.firstNotNullOfOrNull { idx ->
+                    resolvedHints[idx].takeIf { LanguageFilter.isAllowedSourceLanguage(it) }
+                } ?: "auto"
+                val webTranslated = translateBatchWithWeb(chunkTexts, chunkLang, targetLangCode)
+                if (webTranslated.size == chunkTexts.size) {
+                    chunk.forEachIndexed { i, origIndex ->
+                        val orig = items[origIndex].first.trim()
+                        val tr = webTranslated[i].ifBlank { orig }
+                        cache["${mode.name}:$targetLangCode:$orig"] = tr
+                        results[origIndex] = tr
+                    }
+                } else {
+                    remaining.addAll(chunk)
+                }
+            }
+
+            if (remaining.isEmpty()) return results
+
+            // 웹 번역 실패분만 개별 폴백(웹 단건 -> ML Kit 오프라인)
+            coroutineScope {
+                remaining.map { origIndex ->
+                    async(Dispatchers.IO) {
+                        parallelLimiter.withPermit {
+                            val (line, hint) = items[origIndex]
+                            results[origIndex] = translateText(
+                                text = line,
+                                targetLangCode = targetLangCode,
+                                mode = TranslationEngineMode.ML_KIT,
+                                geminiApiKey = geminiApiKey,
+                                sourceLangHint = hint,
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }
+            return results
+        }
+
+        // ML_KIT 전용 모드: 온디바이스 ML Kit 병렬 처리
         return coroutineScope {
             items.map { (line, hint) ->
                 async(Dispatchers.IO) {
@@ -310,12 +383,44 @@ class TranslationEngine {
         }
     }
 
-    private suspend fun translateWithWeb(text: String, targetLangCode: String): String? =
+    private suspend fun translateBatchWithWeb(
+        lines: List<String>,
+        sourceLangCode: String,
+        targetLangCode: String,
+    ): List<String> {
+        if (lines.isEmpty()) return emptyList()
+        if (lines.size == 1) {
+            val single = translateWithWeb(lines[0], targetLangCode, sourceLangCode)
+            return if (single != null) listOf(single) else emptyList()
+        }
+        val delimiter = "\n§§§\n"
+        val joined = lines.joinToString(delimiter)
+        val translatedJoined = translateWithWeb(joined, targetLangCode, sourceLangCode)
+            ?: return emptyList()
+        val split = translatedJoined.split(Regex("""\s*§§§\s*"""))
+        return if (split.size == lines.size) {
+            split.map { it.trim() }
+        } else {
+            emptyList()
+        }
+    }
+
+    private suspend fun translateWithWeb(
+        text: String,
+        targetLangCode: String,
+        sourceLangCode: String = "auto",
+    ): String? =
         withContext(Dispatchers.IO) {
             runCatching {
+                val sl = when (LanguageFilter.normalizeLangCode(sourceLangCode)) {
+                    "ja" -> "ja"
+                    "zh" -> "zh-CN"
+                    "en" -> "en"
+                    else -> "auto"
+                }
                 val encoded = URLEncoder.encode(text, "UTF-8")
                 val url =
-                    "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${
+                    "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sl&tl=${
                         URLEncoder.encode(targetLangCode, "UTF-8")
                     }&dt=t&q=$encoded"
                 val request = Request.Builder()

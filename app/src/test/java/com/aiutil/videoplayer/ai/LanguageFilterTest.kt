@@ -52,4 +52,11 @@ class LanguageFilterTest {
             ),
         )
     }
+
+    @Test
+    fun `parseSenseVoiceLang prefers actual Japanese or English text over mistagged ko`() {
+        assertEquals("ja", LanguageFilter.parseSenseVoiceLang("<|ko|>", "<|ko|>おはようございます"))
+        assertEquals("en", LanguageFilter.parseSenseVoiceLang("<|ko|>", "<|ko|>Hello everyone"))
+        assertEquals("ja", LanguageFilter.parseSenseVoiceLang("<|ja|>", "東京"))
+    }
 }

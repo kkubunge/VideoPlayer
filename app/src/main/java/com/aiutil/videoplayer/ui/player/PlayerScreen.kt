@@ -176,6 +176,7 @@ import com.aiutil.videoplayer.model.PlayerSettings
 import com.aiutil.videoplayer.model.ScreenOrientationMode
 import com.aiutil.videoplayer.model.SeekUnit
 import com.aiutil.videoplayer.model.SupportedLanguages
+import com.aiutil.videoplayer.model.SupportedSourceLanguages
 import com.aiutil.videoplayer.model.TrackOption
 import com.aiutil.videoplayer.model.VideoItem
 import com.aiutil.videoplayer.model.VideoScaleMode
@@ -2581,6 +2582,19 @@ fun PlayerScreen(
                             App.settings.update { it.copy(dualSubtitles = dual) }
                         },
                     )
+                }
+                Text("영상 원본 언어", style = MaterialTheme.typography.titleSmall)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SupportedSourceLanguages.items.forEach { (code, name) ->
+                        FilterChip(
+                            selected = settings.sourceLangCode == code,
+                            onClick = { App.settings.update { it.copy(sourceLangCode = code) } },
+                            label = { Text(name) },
+                        )
+                    }
                 }
                 Text("번역 대상 언어", style = MaterialTheme.typography.titleSmall)
                 Row(

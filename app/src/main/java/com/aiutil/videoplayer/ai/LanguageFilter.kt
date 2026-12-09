@@ -40,16 +40,22 @@ object LanguageFilter {
     }
 
     fun parseSenseVoiceLang(rawLang: String?, rawText: String): String {
-        val fromField = normalizeLangCode(rawLang)
-        if (fromField.isNotEmpty() && fromField != "nospeech") {
-            return fromField
+        val clean = stripSenseVoiceTags(rawText)
+        val byUnicode = inferLangFromUnicode(clean)
+        val fromField = normalizeLangCode(rawLang).takeIf { it.isNotEmpty() && it != "nospeech" }
+        val fromTag = SENSE_VOICE_LANG_REGEX.find(rawText)?.let {
+            normalizeLangCode(it.groupValues[1]).takeIf { c -> c.isNotEmpty() && c != "nospeech" }
         }
-        val tagMatch = SENSE_VOICE_LANG_REGEX.find(rawText)
-        if (tagMatch != null) {
-            val fromTag = normalizeLangCode(tagMatch.groupValues[1])
-            if (fromTag.isNotEmpty()) return fromTag
+        val modelLang = fromField ?: fromTag ?: ""
+
+        // SenseVoice가 짧은 일본어·영어 발화에 <|ko|>를 오태그하는 경우가 잦아 문자 분포를 최우선 신뢰
+        if (byUnicode == "ja" || byUnicode == "ko" || byUnicode == "en") {
+            return byUnicode
         }
-        return inferLangFromUnicode(stripSenseVoiceTags(rawText))
+        if (byUnicode == "zh") {
+            return if (modelLang == "ja") "ja" else "zh"
+        }
+        return modelLang
     }
 
     fun inferLangFromUnicode(text: String): String {

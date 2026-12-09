@@ -57,6 +57,7 @@ import com.aiutil.videoplayer.model.DoubleTapAction
 import com.aiutil.videoplayer.model.PlayerSettings
 import com.aiutil.videoplayer.model.SeekUnit
 import com.aiutil.videoplayer.model.SupportedLanguages
+import com.aiutil.videoplayer.model.SupportedSourceLanguages
 import com.aiutil.videoplayer.model.TranslationEngineMode
 import com.aiutil.videoplayer.player.BackgroundPlaybackService
 import com.aiutil.videoplayer.ui.components.UpdateCenterCard
@@ -420,6 +421,28 @@ fun PlayerSettingsSheet(
                             }
                         }
                     }
+                }
+            }
+
+            Text(
+                text = "영상 원본 언어: ${SupportedSourceLanguages.displayName(settings.sourceLangCode)}",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                text = "언어를 알고 있으면 직접 고정(일본어/중국어/영어)하세요. 짧은 대사 인식률이 크게 올라갑니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SupportedSourceLanguages.items.forEach { (code, name) ->
+                    FilterChip(
+                        selected = settings.sourceLangCode == code,
+                        onClick = { onUpdate { it.copy(sourceLangCode = code) } },
+                        label = { Text(name) },
+                    )
                 }
             }
 

@@ -27,10 +27,10 @@ enum class VideoScaleMode(val label: String) {
 }
 
 enum class TranslationEngineMode(val label: String) {
-    AUTO("자동 (온디바이스 + 웹/Gemini)"),
-    ML_KIT("온디바이스 AI (ML Kit)"),
-    WEB("온라인 자동 번역"),
-    GEMINI("Gemini AI 정밀 번역"),
+    AUTO("자동 (Gemini → 무료 웹 → 오프라인)"),
+    ML_KIT("완전 오프라인 번역 (ML Kit)"),
+    WEB("무료 온라인 번역 (추천·자연스러움)"),
+    GEMINI("Gemini AI 정밀 번역 (API 키 필요)"),
 }
 
 enum class SortOrder(val label: String) {
@@ -128,6 +128,7 @@ data class PlayerSettings(
     val resumePlayback: Boolean = true,
     val backgroundPlayOnScreenLock: Boolean = false,
     val aiTranslateEnabled: Boolean = false,
+    val sourceLangCode: String = "auto",
     val targetLangCode: String = "ko",
     val dualSubtitles: Boolean = true,
     val subtitleFontSizeSp: Int = 18,
@@ -196,6 +197,18 @@ object SupportedLanguages {
         "de" to "독일어 (Deutsch)",
         "vi" to "베트남어 (Tiếng Việt)",
         "th" to "태국어 (ไทย)",
+    )
+
+    fun displayName(code: String): String =
+        items.firstOrNull { it.first == code }?.second ?: code
+}
+
+object SupportedSourceLanguages {
+    val items: List<Pair<String, String>> = listOf(
+        "auto" to "자동 감지 (일·중·영)",
+        "ja" to "일본어 고정",
+        "zh" to "중국어 고정",
+        "en" to "영어 고정",
     )
 
     fun displayName(code: String): String =

@@ -422,11 +422,7 @@ class PreTranslateService : Service() {
             var lastSaveTimeMs = System.currentTimeMillis()
             var lastSavedCount = 0
 
-            val translateMode = if (apiKey.isNotBlank() && settings.translationEngine != TranslationEngineMode.ML_KIT) {
-                TranslationEngineMode.AUTO
-            } else {
-                TranslationEngineMode.ML_KIT
-            }
+            val translateMode = settings.translationEngine
 
             publishRunning(req, "음성 구간 분석 및 자막 생성 중 (0%)", 0.01f, 0, indeterminate = false)
 
@@ -434,6 +430,7 @@ class PreTranslateService : Service() {
                 stt.transcribeFullVideoStream(
                     uriString = req.uriString,
                     filePath = resolvedPath,
+                    sourceLang = settings.sourceLangCode,
                     onProgress = { frac ->
                         val pct = (frac * 100).toInt().coerceIn(0, 99)
                         publishRunning(

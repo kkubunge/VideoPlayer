@@ -460,6 +460,16 @@ object AudioChunkExtractor {
         if (sampleRate == TARGET_SAMPLE_RATE || mono.isEmpty()) return mono
         val ratio = sampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
         val outLen = (mono.size / ratio).toInt().coerceAtLeast(1)
+        if (ratio > 1.0) {
+            // 박스 평균(로우패스) 다운샘플링으로 48kHz/44.1kHz -> 16kHz 변환 시 고주파 앨리어싱 잡음 제거
+            return FloatArray(outLen) { i ->
+                val start = (i * ratio).toInt().coerceIn(0, mono.size - 1)
+                val end = (((i + 1) * ratio).toInt()).coerceIn(start + 1, mono.size)
+                var sum = 0f
+                for (k in start until end) sum += mono[k]
+                sum / (end - start)
+            }
+        }
         return FloatArray(outLen) { i ->
             val pos = i * ratio
             val idx = pos.toInt().coerceIn(0, mono.size - 1)

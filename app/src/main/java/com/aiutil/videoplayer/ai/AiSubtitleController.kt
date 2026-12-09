@@ -350,17 +350,15 @@ class AiSubtitleController(
                         _statusText.value = "오디오 추출 불가"
                         return@launch
                     }
-                    val speechSegs = onDeviceStt.transcribeChunk(samples, normalizedStart)
+                    val speechSegs = onDeviceStt.transcribeChunk(
+                        floatSamples = samples,
+                        chunkStartMs = normalizedStart,
+                        sourceLang = settings.sourceLangCode,
+                    )
                     if (speechSegs.isEmpty()) {
                         emptyList()
                     } else {
-                        val trMode = if (settings.geminiApiKey.isNotBlank() &&
-                            settings.translationEngine != TranslationEngineMode.ML_KIT
-                        ) {
-                            TranslationEngineMode.AUTO
-                        } else {
-                            TranslationEngineMode.ML_KIT
-                        }
+                        val trMode = settings.translationEngine
                         val translated = engine.translateBatchWithHints(
                             items = speechSegs.map { it.text to it.langCode },
                             targetLangCode = settings.targetLangCode,
