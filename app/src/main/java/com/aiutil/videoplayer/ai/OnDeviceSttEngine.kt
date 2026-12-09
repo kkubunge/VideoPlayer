@@ -174,7 +174,7 @@ class OnDeviceSttEngine(private val context: Context) {
                     fixedLang != null -> fixedLang
                     LanguageFilter.isAllowedSourceLanguage(effectiveLang) -> effectiveLang
                     languageConfirmed && LanguageFilter.inferLangFromUnicode(cleanText) != "ko" ->
-                        dominantLang.ifEmpty { continue }
+                        dominantLang.takeIf { it.isNotEmpty() } ?: continue
                     else -> continue
                 }
 
