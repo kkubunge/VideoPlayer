@@ -1,7 +1,7 @@
 # 빌드 실패 로그
 
-- commit: `e010acdaca3fa8b97100c29ea226f56d5f015a42`
-- run: https://github.com/kkubunge/VideoPlayer/actions/runs/48015396715
+- commit: `5be6bb6d6e7c5eb6283e890f9573df1612ac8694`
+- run: https://github.com/kkubunge/VideoPlayer/actions/runs/48427385885
 
 ## 컴파일 오류 (e: / FAILURE / what went wrong)
 ```
@@ -30,30 +30,19 @@
 > Task :app:mergeDebugAssets
 > Task :app:compressDebugAssets FROM-CACHE
 > Task :app:desugarDebugFileDependencies FROM-CACHE
+> Task :app:mergeDebugJniLibFolders
 > Task :app:processDebugManifestForPackage
 > Task :app:checkDebugDuplicateClasses
-> Task :app:mergeExtDexDebug FROM-CACHE
 > Task :app:processDebugResources
+> Task :app:mergeExtDexDebug FROM-CACHE
 > Task :app:mergeLibDexDebug FROM-CACHE
-> Task :app:mergeDebugJniLibFolders
 > Task :app:validateSigningDebug
 > Task :app:writeDebugAppMetadata
 > Task :app:writeDebugSigningConfigVersions
 > Task :app:mergeDebugNativeLibs
 > Task :app:stripDebugDebugSymbols
 > Task :app:compileDebugKotlin FAILED
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/explorer/ExplorerScreen.kt:148:13 Unresolved reference 'triggerRefresh'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2650:64 Unresolved reference 'Intent'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2650:113 Cannot infer type for this parameter. Please specify it explicitly.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2650:119 Cannot infer type for this parameter. Please specify it explicitly.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2651:49 Unresolved reference 'action'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2687:45 Unresolved reference 'Intent'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2687:94 Cannot infer type for this parameter. Please specify it explicitly.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2687:100 Cannot infer type for this parameter. Please specify it explicitly.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2688:33 Unresolved reference 'action'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2689:33 Unresolved reference 'putExtra'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2690:33 Unresolved reference 'putExtra'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2691:33 Unresolved reference 'putExtra'.
+e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ai/OnDeviceSttEngine.kt:177:48 The feature "break continue in inline lambdas" is experimental and should be enabled explicitly
 FAILURE: Build failed with an exception.
 * What went wrong:
 > A failure occurred while executing org.jetbrains.kotlin.compilerRunner.GradleCompilerRunnerWithWorkers$GradleKotlinCompilerWorkAction
@@ -93,12 +82,12 @@ Daemon will be stopped at the end of the build
 > Task :app:mergeDebugAssets
 > Task :app:compressDebugAssets FROM-CACHE
 > Task :app:desugarDebugFileDependencies FROM-CACHE
+> Task :app:mergeDebugJniLibFolders
 > Task :app:processDebugManifestForPackage
 > Task :app:checkDebugDuplicateClasses
-> Task :app:mergeExtDexDebug FROM-CACHE
 > Task :app:processDebugResources
+> Task :app:mergeExtDexDebug FROM-CACHE
 > Task :app:mergeLibDexDebug FROM-CACHE
-> Task :app:mergeDebugJniLibFolders
 > Task :app:validateSigningDebug
 > Task :app:writeDebugAppMetadata
 > Task :app:writeDebugSigningConfigVersions
@@ -108,19 +97,8 @@ Daemon will be stopped at the end of the build
 Unable to strip the following libraries, packaging them as they are: libandroidx.graphics.path.so, liblanguage_id_l2c_jni.so, libonnxruntime.so, libsherpa-onnx-c-api.so, libsherpa-onnx-cxx-api.so, libsherpa-onnx-jni.so, libtranslate_jni.so.
 
 > Task :app:compileDebugKotlin FAILED
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/explorer/ExplorerScreen.kt:148:13 Unresolved reference 'triggerRefresh'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2650:64 Unresolved reference 'Intent'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2650:113 Cannot infer type for this parameter. Please specify it explicitly.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2650:119 Cannot infer type for this parameter. Please specify it explicitly.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2651:49 Unresolved reference 'action'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2687:45 Unresolved reference 'Intent'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2687:94 Cannot infer type for this parameter. Please specify it explicitly.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2687:100 Cannot infer type for this parameter. Please specify it explicitly.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2688:33 Unresolved reference 'action'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2689:33 Unresolved reference 'putExtra'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2690:33 Unresolved reference 'putExtra'.
-e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ui/player/PlayerScreen.kt:2691:33 Unresolved reference 'putExtra'.
-gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/build_apk-1796716817367.json
+e: file:///home/runner/work/VideoPlayer/VideoPlayer/app/src/main/java/com/aiutil/videoplayer/ai/OnDeviceSttEngine.kt:177:48 The feature "break continue in inline lambdas" is experimental and should be enabled explicitly
+gradle/actions: Writing build results to /home/runner/work/_temp/.gradle-actions/build-results/build_apk-1796857719839.json
 
 FAILURE: Build failed with an exception.
 
@@ -329,6 +307,6 @@ Caused by: org.jetbrains.kotlin.gradle.tasks.CompilationErrorException: Compilat
 	... 2 more
 
 
-BUILD FAILED in 24s
+BUILD FAILED in 32s
 30 actionable tasks: 18 executed, 12 from cache
 ```
